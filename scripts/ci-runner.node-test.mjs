@@ -8,7 +8,7 @@ const expression=ci.match(/runs-on: >-\s+\$\{\{([\s\S]*?)\}\}/)?.[1];
 const owner='jacklilyhello', repository=owner+'/TG-two-way-chatbot';
 const dedicated=['self-hosted','linux','x64','tg-two-way-chatbot'];
 const hosted=['ubuntu-latest'];
-const push={repository,repository_owner:owner,actor:owner,event_name:'push',ref:'refs/heads/main'};
+const push={repository,repository_owner:owner,actor:owner,triggering_actor:owner,event_name:'push',ref:'refs/heads/main'};
 const pr={...push,event_name:'pull_request',ref:'refs/pull/1/merge',head_ref:'codex/example',base_ref:'main',
   event:{pull_request:{head:{repo:{full_name:repository}},user:{login:owner}}}};
 
@@ -23,7 +23,7 @@ test('dedicated CI is restricted to trusted repository pushes and owner PRs',()=
   assert.deepEqual(route(pr),dedicated);
   for(const event of [
     {...push,repository:'external/TG-two-way-chatbot'}, {...push,actor:'external'},
-    {...push,ref:'refs/tags/main'}, {...pr,event_name:'pull_request_target'},
+    {...push,triggering_actor:'other'}, {...push,ref:'refs/tags/main'}, {...pr,event_name:'pull_request_target'},
     {...pr,actor:'external'}, {...pr,base_ref:'other'}, {...pr,head_ref:'feature'},
     {...pr,event:{pull_request:{...pr.event.pull_request,user:{login:'external'}}}},
     // An owner re-run and a trusted-looking source branch cannot promote a fork.
@@ -47,4 +47,9 @@ test('the workerd compatibility loader is verified, job-local and non-privileged
   assert.match(script,/[0-9a-f]{64}  libc6.deb' \| sha256sum --check\s+dpkg-deb -x libc6.deb \./);
   assert.match(script,/MINIFLARE_WORKERD_PATH=/);
   assert.doesNotMatch(script,/LD_LIBRARY_PATH=|LD_PRELOAD=|\bsudo\b|\bdocker\b|\bapt(-get)?\b|dpkg -i/);
+});
+
+test('the isolated SQLite directory covers both Worker suites and is removed on exit',()=>{
+  assert.match(ci,/test_tmp=\$\(mktemp -d \/dev\/shm\/chatbot-vitest\.X+\)\s+trap 'rm -rf -- "\$test_tmp"' EXIT\s+export TMPDIR="\$test_tmp"/);
+  assert.match(ci,/node scripts\/ci-worker-smoke.mjs\s+npm test\s+npx vitest run --config scripts\/reliability-drill\/vitest.config.ts/);
 });

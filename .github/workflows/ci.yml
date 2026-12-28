@@ -16,7 +16,7 @@ jobs:
     runs-on: >-
       ${{ fromJSON(
         github.repository == 'jacklilyhello/TG-two-way-chatbot' &&
-        github.actor == github.repository_owner &&
+        github.actor == github.repository_owner && github.triggering_actor == github.repository_owner &&
         ((github.event_name == 'push' &&
           (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/codex/'))) ||
          (github.event_name == 'pull_request' &&
@@ -70,9 +70,7 @@ jobs:
           test_tmp=$(mktemp -d /dev/shm/chatbot-vitest.XXXXXXXX)
           trap 'rm -rf -- "$test_tmp"' EXIT
           export TMPDIR="$test_tmp"
-          node -e "console.log('Parallelism', require('node:os').availableParallelism(), 'memory limit', process.constrainedMemory())"
-          time timeout -k 10 50 node scripts/ci-worker-smoke.mjs
-          time timeout -k 10 75 npm test -- tests/ingress.test.ts --reporter=verbose
+          timeout -k 10 50 node scripts/ci-worker-smoke.mjs
           npm test
           npx vitest run --config scripts/reliability-drill/vitest.config.ts
       - run: node scripts/check-instances.mjs
