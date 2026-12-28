@@ -1,15 +1,15 @@
 // Verify the runtime can boot and serve a request before the full Worker suite.
 // This exercises only local Miniflare bindings, without an instance or network fallback.
-import { Miniflare } from 'miniflare';
+import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import assert from 'node:assert/strict';
 
-const mf = new Miniflare({
+const mf = new Miniflare(convertV4MiniflareOptions({
   modules: true,
   script: 'export default { async fetch(request, env) { return Response.json(await env.DB.prepare("SELECT 42 AS n").first()) } }',
   compatibilityDate: '2026-10-11',
   cf: false,
   d1Databases: ['DB'],
-});
+}));
 try {
   console.log('Starting isolated Worker');
   await mf.ready;
