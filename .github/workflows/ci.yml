@@ -58,16 +58,23 @@ jobs:
         if: runner.environment == 'self-hosted'
         shell: bash
         run: bash scripts/ci-workerd.sh
-      - name: Probe isolated Worker and D1
-        run: time timeout -k 10 50 node scripts/ci-worker-smoke.mjs
-      - name: Check types and exercise the Worker pool
-        run: |
-          npm run typecheck
-          time timeout -k 10 75 npm test -- tests/ingress.test.ts --reporter=verbose
-          npm test
+      - run: npm run typecheck
       - run: node --test scripts/*.node-test.mjs
       - run: npx tsc -p scripts/reliability-drill/tsconfig.json
-      - run: npx vitest run --config scripts/reliability-drill/vitest.config.ts
+      - name: Exercise isolated Worker and D1 suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Miniflare uses real SQLite files. Keep their temporary journal
+          # traffic inside a private tmpfs directory for this step only.
+          test_tmp=$(mktemp -d /dev/shm/chatbot-vitest.XXXXXXXX)
+          trap 'rm -rf -- "$test_tmp"' EXIT
+          export TMPDIR="$test_tmp"
+          node -e "console.log('Parallelism', require('node:os').availableParallelism(), 'memory limit', process.constrainedMemory())"
+          time timeout -k 10 50 node scripts/ci-worker-smoke.mjs
+          time timeout -k 10 75 npm test -- tests/ingress.test.ts --reporter=verbose
+          npm test
+          npx vitest run --config scripts/reliability-drill/vitest.config.ts
       - run: node scripts/check-instances.mjs
       - name: Build and validate the dry-run Worker
         run: |
