@@ -30,7 +30,8 @@ async function dispatch(id:number,message:TGMessage,edited=false) {
 const recall=(id:number,target:number)=>dispatch(id,outgoing(id,'/sc',{reply_to_message:outgoing(target,'target')}));
 const row=async(id:number)=>(await one<MessageRow>(e,'SELECT * FROM messages WHERE source_id=?',id))!;
 const calls=(method:string)=>requests.filter(r=>r.method===method);
-const history=()=>all(e,'SELECT update_id,previous_text,archive_status FROM message_revisions ORDER BY id');
+const history=()=>all<{update_id:number;previous_text:string;archive_status:string}>(e,
+  'SELECT update_id,previous_text,archive_status FROM message_revisions ORDER BY id');
 
 beforeEach(async()=>{
   requests=[];journal=new Map();override=()=>undefined;
@@ -115,6 +116,79 @@ describe('edits keep the private original and the administrator copy linked',()=
     expect(calls('editMessageText')[1].params.entities).toEqual([{type:'strikethrough',offset:0,length:5}]);
     expect(await history()).toHaveLength(1);
     expect((await row(11)).version).toBe(3);
+  });
+
+  it.each(['text','photo','video'] as const)('groups consecutive format-only %s versions with one struck copy and accurate current offsets',async kind=>{
+    const value='🍀 <&> same',bold={type:'bold',offset:0,length:value.length};
+    const message=(text:string,entities:Params[]=[])=>kind==='text'?incoming(11,text,{entities}):
+      incoming(11,undefined,{[kind]:kind==='photo'?[{file_id:'pic'}]:{file_id:'clip'},caption:text,caption_entities:entities});
+    await dispatch(1,message(value));
+    await dispatch(2,{...message(value,[bold]),edit_date:102},true);
+    const latest='✨ next',italic={type:'italic',offset:2,length:4};
+    const job=await dispatch(3,{...message(latest,[italic]),edit_date:103},true);
+    await execute(e,job);
+    const old=value+'\n（格式变化 · 纯文本 → 粗体）',prefix=old+'\n\n编辑为：';
+    const edits=calls(kind==='text'?'editMessageText':'editMessageCaption');
+    expect(edits).toHaveLength(2);
+    const params=edits[1].params;
+    expect(params.text??params.caption).toBe(prefix+latest);
+    expect(params.entities??params.caption_entities).toEqual([
+      {type:'strikethrough',offset:0,length:old.length},{...italic,offset:prefix.length+italic.offset}]);
+    expect((await history()).map(h=>h.update_id)).toEqual([2,3]);
+    await recall(4,801);
+    expect(calls('deleteMessage').map(r=>r.params)).toEqual([{chat_id:'20001',message_id:11}]);
+  });
+
+  it('distinguishes visual changes from reordered or duplicated entity metadata and never republishes a hidden target',async()=>{
+    const bold={type:'bold',offset:0,length:5},italic={...bold,type:'italic'};
+    const first={...bold,type:'text_link',url:'https://example.com/first'};
+    const second={...first,url:'https://example.com/second'};
+    const edit=(id:number,entities:Params[],text='label')=>dispatch(id,incoming(11,text,{entities,edit_date:100+id}),true);
+    await dispatch(1,incoming(11,'label',{entities:[bold,italic]}));
+    await edit(2,[italic,bold,bold]);
+    expect(calls('editMessageText')).toHaveLength(0);
+    await edit(3,[first]);await edit(4,[second]);await edit(5,[],'end');
+    expect((await history()).map(h=>h.update_id)).toEqual([3,4,5]);
+    const display=calls('editMessageText').at(-1)!.params;
+    expect(String(display.text).match(/label/g)).toHaveLength(1);
+    expect(display.text).toContain('文字链接 → 文字链接');
+    expect(JSON.stringify(display)).not.toContain('example.com');
+    expect(display.entities).toHaveLength(1);
+  });
+
+  it('keeps a repeated phrase after a different intervening message in chronological order',async()=>{
+    await dispatch(1,incoming(11,'one'));
+    for(const [id,text] of [[2,'two'],[3,'one'],[4,'end']] as const)
+      await dispatch(id,incoming(11,text,{edit_date:100+id}),true);
+    expect(calls('editMessageText').at(-1)!.params.text).toBe('one\n\ntwo\n\none\n\n编辑为：end');
+  });
+
+  it('preserves format history once on a protected overflow page and leaves the entire latest text in place',async()=>{
+    await dispatch(1,incoming(11,'stable'));
+    await dispatch(2,incoming(11,'stable',{entities:[{type:'bold',offset:0,length:6}],edit_date:102}),true);
+    const latest='🧩'.repeat(4096);
+    const job=await dispatch(3,incoming(11,latest,{edit_date:103}),true);
+    await execute(e,job);
+    const text='stable\n（格式变化 · 纯文本 → 粗体）';
+    expect(calls('editMessageText').at(-1)!.params.text).toBe(latest);
+    const archive=requests.filter(r=>r.key.endsWith(':history'));
+    expect(archive).toHaveLength(1);
+    expect(archive[0].params).toMatchObject({text,protect_content:true,chat_id:e.ADMIN_CHAT_ID,
+      entities:[{type:'strikethrough',offset:0,length:text.length}],reply_parameters:{message_id:801}});
+    expect((await history()).map(h=>h.archive_status)).toEqual(['success','success']);
+  });
+
+  it('shortens only the format annotation if a previous page would exceed 4096 characters',async()=>{
+    const long='z'.repeat(4080);
+    await dispatch(1,incoming(11,long));
+    await dispatch(2,incoming(11,'a',{edit_date:102}),true);
+    await dispatch(3,incoming(11,'a',{entities:[{type:'bold',offset:0,length:1}],edit_date:103}),true);
+    await dispatch(4,incoming(11,'new'.repeat(50),{edit_date:104}),true);
+    const archive=requests.filter(r=>r.key.endsWith(':history'));
+    expect(archive).toHaveLength(1);
+    expect(archive[0].params.text).toBe(long+'\n\na 2版');
+    expect(String(archive[0].params.text).length).toBeLessThanOrEqual(4096);
+    expect(await history()).toHaveLength(3);
   });
 
   it.each([1024,4096])('archives an overflowing page once to a protected forum reply while retaining all %i current characters',async limit=>{
