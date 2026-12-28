@@ -8,6 +8,7 @@ import {DEFAULT_FIXED_TEXT} from './settings';
 import {deletionNotice,deletionReasons,deletionResult,deliveryMappingError,validPrivateRow,type DeletionResult} from './deletion';
 import {syncReceipt} from './receipts';
 import {commitEdit,longCaption,longCaptionHint,planHistory,sameMedia} from './edit-history';
+import {offerAlbumChoice} from './album-recall';
 import {internalForward, admittedBindingMatches, albumMemberBindingMatches,privateAdmissionMatches} from './security';
 import {bindRetryNotice, deliveryRetryButton, latestDelivery, type DeliveryAttempt} from './delivery-retry';
 export {handleReaction} from './receipts';
@@ -587,6 +588,16 @@ export async function deleteSingle(e: Env, job: Job, m: TGMessage, u: UserRow,wa
   if(!row || row.user_id!==u.tgid || row.thread_id!==u.thread_id || row.business!==1 || !['in','out'].includes(row.direction))
     return feedback('未删除：当前话题没有这条消息的用户端映射。请回复原业务消息，不要回复资料卡、历史补充或命令。');
   if(matches.length!==1||!validPrivateRow(e,row))return feedback('未删除：消息映射冲突，已停止操作。');
+  if(reply.media_group_id&&!row.media_group)return feedback('未删除：原相册映射不完整，无法安全确认目标。');
+  if(await offerAlbumChoice(e,job,u,row,String(m.from!.id)))return;
+  await recallMapped(e,job,u,row,waitUntil);
+}
+
+/** Called after a direct reply or a single authenticated album selection. */
+export async function recallMapped(e:Env,job:Job,u:UserRow,row:MessageRow,waitUntil?:WaitUntil) {
+  const feedback=(reason:string)=>deletionNotice(e,`sc:${job.id}:result`,u.thread_id,reason);
+  if(!row.admin_id||!u.thread_id||row.user_id!==u.tgid||row.thread_id!==u.thread_id||row.business!==1||
+     !['in','out'].includes(row.direction)||!validPrivateRow(e,row))return feedback('未删除：消息映射冲突，已停止操作。');
   if(row.direction==='in' && row.deletion!=='deleted' && row.deletion!=='unknown') {
     // Do not tombstone a different private original if album copy IDs were
     // swapped. A clear uses its own captured private IDs, not this reply.
@@ -595,7 +606,7 @@ export async function deleteSingle(e: Env, job: Job, m: TGMessage, u: UserRow,wa
   }
   const key=`delete:${row.id}:${job.id}`;
   const repeated=row.deletion==='deleted'&&row.deletion_op!==`${e.RECOVERY_EPOCH}:${key}`;
-  const result=await deleteRow(e,row,key,{deletionAdminId:reply.message_id,threadVersion:{userId:u.tgid,version:u.binding_version,threadId:u.thread_id}},waitUntil);
+  const result=await deleteRow(e,row,key,{deletionAdminId:row.admin_id,threadVersion:{userId:u.tgid,version:u.binding_version,threadId:u.thread_id}},waitUntil);
   if (!row.media_group) await syncReceipt(e,row.id,false,waitUntil);
   if(repeated)return feedback('这条私聊消息此前已确认删除，未重复操作。');
   if (row.media_group) await albumStatus(e, row, true, `delete:${job.id}`,waitUntil);

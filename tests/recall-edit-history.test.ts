@@ -347,3 +347,88 @@ describe('private-only recall and actionable administrator feedback',()=>{
     expect(await row(11)).toMatchObject({tombstone:0,deletion:'none'});
   });
 });
+
+describe('album replies collapsed onto the first member',()=>{
+  async function open(inbound=false) {
+    const message=inbound?incoming:outgoing;
+    const first=await admit(1,message(20,undefined,{media_group_id:'pair',photo:[{file_id:'blue'}]}));
+    await admit(2,message(21,undefined,{media_group_id:'pair',photo:[{file_id:'green'}]}));
+    await run(e,'UPDATE media_groups SET due_at=0');
+    await execute(e,first);
+    const command=await recall(3,inbound?801:20);
+    await execute(e,command);
+    const menus=calls('sendMessage').filter(r=>r.key.endsWith(':selection'));
+    expect(menus).toHaveLength(1);
+    expect(menus[0].params).toMatchObject({chat_id:e.ADMIN_CHAT_ID,message_thread_id:40,
+      reply_parameters:{message_id:inbound?801:20},text:expect.stringContaining('尚未删除')});
+    const {inline_keyboard:keyboard}=menus[0].params.reply_markup as {inline_keyboard:{text:string;callback_data:string}[][]};
+    expect(keyboard.flat().map(b=>b.text)).toEqual(['撤回第 1 项','撤回第 2 项','取消']);
+    expect(calls('deleteMessage')).toHaveLength(0);
+    expect((await row(20)).tombstone).toBe(0);
+    const tokens=keyboard.flat().map(b=>b.callback_data);
+    expect(new Set(tokens).size).toBe(3);
+    return {tokens,command};
+  }
+  async function press(id:number,data:string,extra:Partial<TGMessage>={},actor=10001) {
+    const update:TGUpdate={update_id:id,callback_query:{id:'cb'+id,from:{id:actor},data,
+      message:outgoing(803,'menu',{from:{id:Number(e.EXPECTED_BOT_ID),is_bot:true},...extra})}};
+    await accept(e,update);
+    const job=(await one<Job>(e,'SELECT * FROM jobs WHERE dedupe=?','u:'+id))!;
+    await execute(e,job);
+    return job;
+  }
+  it.each([false,true])('recalls exactly the chosen second member and consumes all sibling buttons (inbound=%s)',async inbound=>{
+    const {tokens,command}=await open(inbound);
+    const choice=await press(4,tokens[1]);
+    await execute(e,choice);
+    await execute(e,command);
+    await press(5,tokens[0]);
+    await press(6,tokens[1]);
+    expect(calls('deleteMessage').map(r=>r.params)).toEqual([{chat_id:'20001',message_id:inbound?21:802}]);
+    expect(calls('deleteMessage')[0].guard?.deletionAdminId).toBe(inbound?802:21);
+    expect(await row(20)).toMatchObject({deletion:'none',tombstone:0});
+    expect(await row(21)).toMatchObject({deletion:'deleted',tombstone:1});
+    expect(calls('sendMessage').filter(r=>r.key.endsWith(':selection'))).toHaveLength(1);
+    expect(calls('sendMessage').some(r=>String(r.params.text).includes('已确认1/2'))).toBe(true);
+    expect(calls('editMessageText')).toHaveLength(1);
+    expect(calls('editMessageText')[0].params).toMatchObject({chat_id:e.ADMIN_CHAT_ID,message_id:803,reply_markup:{inline_keyboard:[]}});
+    expect(calls('sendMessage').every(r=>r.params.chat_id===e.ADMIN_CHAT_ID)).toBe(true);
+    expect(await one(e,"SELECT COUNT(*) n FROM callback_actions WHERE kind='album_recall' AND used=0")).toEqual({n:0});
+  });
+  it('allows selecting the first member explicitly',async()=>{
+    const {tokens}=await open();
+    await press(4,tokens[0]);
+    expect(calls('deleteMessage').map(r=>r.params)).toEqual([{chat_id:'20001',message_id:801}]);
+    expect(await row(21)).toMatchObject({deletion:'none',tombstone:0});
+  });
+  it('cancels without authorizing later clicks',async()=>{
+    const {tokens}=await open();
+    await press(4,tokens[2]);
+    await press(5,tokens[1]);
+    expect(calls('deleteMessage')).toHaveLength(0);
+    expect(calls('editMessageText')[0].params.text).toContain('已取消');
+  });
+  it.each(['thread','binding','wrong bot','wrong actor','message','instance','epoch','expired','version','swapped','late member'] as const)(
+    'refuses a stale or invalid %s choice without changing a private original',async mismatch=>{
+    const {tokens}=await open();
+    if(mismatch==='binding')await run(e,"UPDATE users SET binding_version=3 WHERE tgid='20001'");
+    if(mismatch==='instance'||mismatch==='epoch')await run(e,`UPDATE callback_actions SET payload=json_set(payload,'$.${mismatch}','other') WHERE kind='album_recall'`);
+    if(mismatch==='expired')await run(e,"UPDATE callback_actions SET expires_at=1 WHERE kind='album_recall'");
+    if(mismatch==='version')await run(e,"UPDATE messages SET version=version+1 WHERE source_id=21");
+    if(mismatch==='swapped')await run(e,'UPDATE messages SET private_id=1603-private_id');
+    if(mismatch==='late member')await admit(7,outgoing(22,undefined,{media_group_id:'pair',photo:[{file_id:'new'}]}));
+    if(mismatch==='wrong actor')e.ADMIN_IDS+=',10002';
+    await press(4,tokens[1],mismatch==='thread'?{message_thread_id:41}:mismatch==='wrong bot'?{from:{id:9,is_bot:true}}:
+      mismatch==='message'?{message_id:900}:{},mismatch==='wrong actor'?10002:10001);
+    expect(calls('deleteMessage')).toHaveLength(0);
+    for(const id of [20,21])expect(await row(id)).toMatchObject({tombstone:0,deletion:'none'});
+  });
+  it('recovers an already accepted selection after a retry past expiry without reissuing deletion',async()=>{
+    const {tokens}=await open(true);
+    const job=await press(4,tokens[1]);
+    await run(e,"UPDATE callback_actions SET expires_at=1 WHERE kind='album_recall'");
+    await execute(e,job);
+    expect(calls('deleteMessage')).toHaveLength(1);
+    expect(calls('sendMessage').filter(r=>r.key.includes('album-summary'))).toHaveLength(1);
+  });
+});

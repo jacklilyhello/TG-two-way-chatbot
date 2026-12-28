@@ -1,7 +1,8 @@
 import type {Env, Job, Params, TGMessage, TGUpdate, TGUser, UserRow} from './types';
 import {all, audit, enqueue, now, one, run, setSetting, setting, stmt, user, logOutboxStatements, wakeLogs, wakeWork, logEpochStatements} from './db';
 import {call, notify, RetryLater, type IssueGuard, type Outcome} from './operations';
-import {deleteSingle} from './messaging';
+import {deleteSingle,recallMapped} from './messaging';
+import {claimAlbumChoice} from './album-recall';
 import {deletionNotice} from './deletion';
 import {DEFAULT_FIXED_TEXT} from './settings';
 import {internalForward} from './security';
@@ -474,7 +475,8 @@ async function callbacks(e: Env, job: Job, update: TGUpdate, waitUntil?:(promise
  const a = match ? await one<Action>(e,'SELECT * FROM callback_actions WHERE token=?',match[1]) : null;
  const stamp = update.update_id+1;
  const completedBan=a&&a.used>0&&(a.kind==='card_block'||a.kind==='card_unblock');
- if (!a || (a.expires_at<now() && !(a.kind==='clear_confirm' && a.used===stamp)) || (a.actor_id!=='*' && a.actor_id!==String(cb.from.id)) || a.thread_id!==threadOf(m) || (a.used!==0 && a.used!==stamp&&!completedBan)) {await answer(e,job,cb.id,'按钮已失效或无权操作。');return;}
+ const accepted=a&&a.used===stamp&&(a.kind==='clear_confirm'||a.kind==='album_recall');
+ if (!a || (a.expires_at<now() && !accepted) || (a.actor_id!=='*' && a.actor_id!==String(cb.from.id)) || a.thread_id!==threadOf(m) || (a.used!==0 && a.used!==stamp&&!completedBan)) {await answer(e,job,cb.id,'按钮已失效或无权操作。');return;}
  const payload = actionPayload(a);
  if (payload.instance!==e.INSTANCE_ID) {await answer(e,job,cb.id,'实例不匹配。');return;}
  if (a.kind==='panel') {
@@ -527,6 +529,17 @@ async function callbacks(e: Env, job: Job, update: TGUpdate, waitUntil?:(promise
  }
  if (a.kind==='delivery_retry') {
   await answer(e,job,cb.id,await reserveDeliveryRetry(e,job,update,a,u));return;
+ }
+ if (a.kind==='album_recall') {
+  const choice=await claimAlbumChoice(e,job,u,update,a);
+  if(typeof choice==='string'){await answer(e,job,cb.id,choice);return;}
+  const text=choice.target?`已选择原相册第 ${choice.position} 项，实际撤回结果见本话题。`:'已取消本次相册撤回。';
+  await answer(e,job,cb.id,text,false);
+  if(choice.target)await recallMapped(e,job,u,choice.target,waitUntil);
+  await call(e,`sc:${job.id}:selection-close`,'editMessageText',{
+   chat_id:e.ADMIN_CHAT_ID,message_id:m.message_id,text,reply_markup:{inline_keyboard:[]}
+  },{threadVersion:{userId:u.tgid,threadId:u.thread_id!,version:u.binding_version}});
+  return;
  }
  if (a.kind==='card_block' || a.kind==='card_unblock') {
   const blocked = a.kind==='card_block' ? 1 : 0;
