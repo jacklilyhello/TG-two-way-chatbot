@@ -46,7 +46,7 @@ describe('batched idle path preserves live security checks',()=>{
   expect(vi.mocked(fetch)).not.toHaveBeenCalled();
   expect(values.has(`rate:${e.ADMIN_CHAT_ID}`)).toBe(false);
   expect(await one(e,'SELECT delivery,admin_id FROM messages WHERE source_id=10')).toEqual({delivery:'suppressed',admin_id:null});
-  expect(await one(e,"SELECT phase,reason FROM operations WHERE method='copyMessage'")).toEqual({phase:'failed',reason:'cancelled_by_state'});
+  expect(await one(e,"SELECT phase,reason FROM operations WHERE method='sendMessage'")).toEqual({phase:'failed',reason:'cancelled_by_state'});
  });
  it('honors a persistent pause set after the operation preflight but before the final Bot check',async()=>{
   const job=await admitted();
@@ -54,7 +54,7 @@ describe('batched idle path preserves live security checks',()=>{
   await expect(execute(e,job)).rejects.toBeInstanceOf(RetryLater);
   expect(vi.mocked(fetch)).not.toHaveBeenCalled();
   expect(values.has('op:initial:send:1')).toBe(false);
-  expect(await one(e,"SELECT phase FROM operations WHERE method='copyMessage'")).toEqual({phase:'prepared'});
+  expect(await one(e,"SELECT phase FROM operations WHERE method='sendMessage'")).toEqual({phase:'prepared'});
   expect(await one(e,'SELECT delivery,admin_id FROM messages WHERE source_id=10')).toEqual({delivery:'pending',admin_id:null});
  });
  it.each(['new','existing'])('rolls back the %s user profile if the final batched snapshot read fails',async kind=>{

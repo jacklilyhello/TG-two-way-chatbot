@@ -49,7 +49,7 @@ describe('moderation decisions across irreversible delivery recovery',()=>{
   await expect(execute(broken,j)).rejects.toThrow('synthetic mapping write failure');
   expect(await one(e,"SELECT json_extract(payload,'$.moderationChecked') checked FROM jobs WHERE id=?",j.id)).toEqual({checked:1});
   await addRule();await execute(e,j);
-  expect(requests.filter(request=>request.method==='copyMessage')).toHaveLength(1);
+  expect(requests.filter(request=>request.method==='sendMessage')).toHaveLength(1);
   expect(await one(e,'SELECT delivery,admin_id FROM messages WHERE source_id=1')).toEqual({delivery:'success',admin_id:9001});
   expect(await one(e,"SELECT blocked FROM users WHERE tgid='20001'")).toEqual({blocked:0});
  });

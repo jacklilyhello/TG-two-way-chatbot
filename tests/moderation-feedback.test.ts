@@ -182,16 +182,16 @@ describe('urgent card control requests share all final safety reservations',()=>
   await card();let clock=100000;vi.spyOn(Date,'now').mockImplementation(()=>clock);
   const {invoke,values}=bot(),started=deferred<void>(),release=deferred<Response>();
   vi.mocked(fetch).mockImplementation(async input=>{
-   if(String(input).endsWith('/deleteMessage')){started.resolve();return release.promise;}
+   if(String(input).endsWith('/editMessageText')){started.resolve();return release.promise;}
    return Response.json({ok:true,result:true});
   });
-  const deletion=invoke('slow-delete-control','deleteMessage',{chat_id:base.ADMIN_CHAT_ID,message_id:501});await started.promise;
+  const ordinary=invoke('slow-edit-control','editMessageText',{chat_id:base.ADMIN_CHAT_ID,message_id:501,text:'ordinary edit'});await started.promise;
   clock=103100;
-  expect((await invoke('urgent-after-delete','editMessageReplyMarkup',{chat_id:base.ADMIN_CHAT_ID,message_id:500,reply_markup:{inline_keyboard:[]}},guard)).status).toBe(200);
+  expect((await invoke('urgent-after-edit','editMessageReplyMarkup',{chat_id:base.ADMIN_CHAT_ID,message_id:500,reply_markup:{inline_keyboard:[]}},guard)).status).toBe(200);
   expect(values.get(`rate:mutation:${base.ADMIN_CHAT_ID}`)).toBe(106200);
-  clock=103200;release.resolve(Response.json({ok:true,result:true}));await deletion;
+  clock=103200;release.resolve(Response.json({ok:true,result:true}));await ordinary;
   expect(values.get(`rate:mutation:${base.ADMIN_CHAT_ID}`)).toBe(106200);
-  expect((await invoke('next-delete','deleteMessage',{chat_id:base.ADMIN_CHAT_ID,message_id:502})).status).toBe(429);
+  expect((await invoke('next-edit','editMessageText',{chat_id:base.ADMIN_CHAT_ID,message_id:502})).status).toBe(429);
   expect(vi.mocked(fetch)).toHaveBeenCalledTimes(2);
  });
  it.each(['backoff','pause','moderation'] as const)('keeps %s effective for the independent card control lane',async condition=>{

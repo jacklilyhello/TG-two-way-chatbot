@@ -41,22 +41,24 @@ describe('automatic bans through persisted ingress and actual dispatcher',()=>{
   expect(notes[0].params).toMatchObject({chat_id:e.ADMIN_CHAT_ID,message_thread_id:40});
   expect(String(notes[0].params.text)).toContain('SYNTHETIC-AD');
   expect(requests.findIndex(r=>r===notes[0])).toBeGreaterThan(methods.indexOf('pinChatMessage'));
-  expect(requests.some(r=>r.method==='copyMessage'||String(r.params.chat_id)==='20001'&&r.method==='sendMessage')).toBe(false);
+  expect(requests.some(r=>r.method==='copyMessage'||r.params.text==='synthetic-ad offer'||String(r.params.chat_id)==='20001'&&r.method==='sendMessage')).toBe(false);
   await execute(e,await admit({update_id:11,message:incoming(11,{text:'synthetic-ad again'})}));
   expect(await one(e,'SELECT COUNT(*) n FROM ban_events WHERE changed=1')).toEqual({n:1});
  });
- it.each(['text','caption','edit'] as const)('matches regex on %s and suppresses the triggering content',async kind=>{
+ it.each(['text','caption','edit','edited caption'] as const)('matches regex on %s and suppresses the triggering content',async kind=>{
   await rule('regex','SYNTHETIC-[0-9]{2}');
   await run(e,"INSERT INTO users(tgid,first_contact,thread_id,binding_version,card_id) VALUES('20001',1,40,1,500)");
   let j:Job;
-  if(kind==='edit'){
-   await admit({update_id:20,message:incoming(20)});
+  if(kind==='edit'||kind==='edited caption'){
+   const original=kind==='edit'?incoming(20):incoming(20,{text:undefined,photo:[{file_id:'fixture'}],caption:'safe'});
+   await admit({update_id:20,message:original});
    await run(e,"UPDATE messages SET delivery='success',admin_id=600,thread_id=40 WHERE source_id=20");
-   j=await admit({update_id:21,edited_message:incoming(20,{text:'SYNTHETIC-42',edit_date:2})});
+   j=await admit({update_id:21,edited_message:{...original,[kind==='edit'?'text':'caption']:'SYNTHETIC-42',edit_date:2}});
   }else j=await admit({update_id:20,message:incoming(20,kind==='caption'?{text:undefined,photo:[{file_id:'synthetic-file'}],caption:'SYNTHETIC-42'}:{text:'SYNTHETIC-42'})});
   await execute(e,j);
   expect(await one(e,"SELECT blocked FROM users WHERE tgid='20001'")).toEqual({blocked:1});
-  expect(requests.some(r=>['copyMessage','editMessageText','editMessageCaption','sendMediaGroup'].includes(r.method))).toBe(false);
+  expect(requests.some(r=>['sendMessage','copyMessage','editMessageText','editMessageCaption','editMessageMedia','sendMediaGroup'].includes(r.method))).toBe(false);
+  expect(await one(e,'SELECT * FROM message_revisions')).toBeNull();
  });
  it('checks a later album caption before delivering any uncaptioned member',async()=>{
   await rule('keyword','SYNTHETIC-ALBUM-AD');
@@ -78,13 +80,13 @@ describe('automatic bans through persisted ingress and actual dispatcher',()=>{
   await execute(e,j);
   expect(await one(e,"SELECT blocked FROM users WHERE tgid='20001'")).toEqual({blocked:0});
   expect(await one(e,'SELECT delivery FROM messages WHERE source_id=40')).toEqual({delivery:'blocked'});
-  expect(requests.some(r=>r.method==='copyMessage')).toBe(false);
+  expect(requests.some(r=>r.method==='copyMessage'||r.params.text==='SYNTHETIC-AD')).toBe(false);
  });
  it('delivers a nonmatch normally and rejects ordinary /mb rules management silently',async()=>{
   await rule('keyword','SYNTHETIC-AD');
   await run(e,"INSERT INTO users(tgid,first_contact,thread_id,binding_version,card_id) VALUES('20001',1,40,1,500)");
   await execute(e,await admit({update_id:50,message:incoming(50)}));
-  expect(requests.filter(r=>r.method==='copyMessage')).toHaveLength(1);
+  expect(requests.filter(r=>r.method==='sendMessage'&&r.params.chat_id===e.ADMIN_CHAT_ID&&r.params.text===incoming(50).text)).toHaveLength(1);
   await execute(e,await admit({update_id:51,message:incoming(51,{text:'/mb rules add keyword forbidden'})}));
   expect(await one(e,'SELECT COUNT(*) n FROM block_rules')).toEqual({n:1});
   expect(requests.some(r=>r.method==='sendMessage'&&String(r.params.chat_id)==='20001')).toBe(false);

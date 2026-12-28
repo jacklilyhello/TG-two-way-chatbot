@@ -6,7 +6,7 @@ import type {BroadcastGuard} from './broadcast-guard';
 export type Outcome<T = any> = {status: 'success'; result: T; confirmedAt?: number} | {status: 'failed' | 'unknown'; reason: string; code?: number};
 export class RetryLater extends Error { constructor(public due: number) {super('retry_later');} }
 interface Ledger {method: string;phase: string;result: string | null;reason: string | null;code: number | null;updated_at:number}
-export interface IssueGuard {priority?:'moderation-card';messageIds?:number[];threadVersion?:{userId:string;version:number;threadId?:number;moderationVersion?:number};unblockedUser?:string;receipt?:ReceiptGuard;deliveryRetry?:DeliveryRetryGuard;broadcast?:BroadcastGuard}
+export interface IssueGuard {priority?:'moderation-card';messageIds?:number[];deletionRow?:number;threadVersion?:{userId:string;version:number;threadId?:number;moderationVersion?:number};unblockedUser?:string;receipt?:ReceiptGuard;deliveryRetry?:DeliveryRetryGuard;broadcast?:BroadcastGuard}
 interface Timing {transportMs:number;botWaitMs:number;apiMs:number|null}
 function responseTiming(response:Response,started:number):Timing {
  const number=(name:string)=>{const text=response.headers.get(name);const value=Number(text);return text!==null&&Number.isFinite(value)&&value>=0?Math.round(value):null;};
@@ -18,21 +18,28 @@ async function persistOutcome(e:Env,opKey:string,method:string,outcome:Outcome,i
   e.DB.prepare('INSERT INTO delivery_events(op_key,method,status,code,created_at) SELECT ?,?,?,?,? WHERE EXISTS(SELECT 1 FROM operations WHERE op_key=? AND phase=?) AND NOT EXISTS (SELECT 1 FROM delivery_events WHERE op_key=? AND status=?)').bind(opKey,method,outcome.status,outcome.status==='success'?null:outcome.code??null,now(),opKey,outcome.status,opKey,outcome.status)
  ]);
 }
+/** Finalize just the existing issued operation. The journal route is ordered
+ * with the original call and can never make a new Telegram request. */
+async function reconcileJournal(e:Env,opKey:string,method:string):Promise<Outcome> {
+ const stub=e.BOT.get(e.BOT.idFromName(e.INSTANCE_ID));
+ const started=now();
+ const response=await stub.fetch('https://coordinator/journal',{method:'POST',body:JSON.stringify({key:opKey})});
+ if(!response.ok)throw new Error('journal_reconciliation_unavailable');
+ const outcome=await response.json<Outcome>();
+ if(!['success','failed','unknown'].includes(outcome.status))throw new Error('journal_reconciliation_invalid');
+ await persistOutcome(e,opKey,method,outcome,true,responseTiming(response,started));
+ return outcome;
+}
+export async function recoverIssuedDelete(e:Env,opKey:string) {
+ return reconcileJournal(e,opKey,'deleteMessage');
+}
 /** Reconcile only response journals while paused; no business jobs or external
  * requests are executed, including for rows from a previous recovery epoch. */
 export async function reconcileIssued(e:Env):Promise<number> {
  if(e.PAUSED!=='true'&&!await one(e,"SELECT key FROM settings WHERE key='paused' AND value='1'"))return 0;
  const rows=await all<{op_key:string;method:string}>(e,"SELECT op_key,method FROM operations WHERE phase='issued' ORDER BY updated_at,op_key LIMIT 40");
  if(!rows.length)return 0;
- const stub=e.BOT.get(e.BOT.idFromName(e.INSTANCE_ID));
- for(const row of rows) {
-  const started=now();
-  const response=await stub.fetch('https://coordinator/journal',{method:'POST',body:JSON.stringify({key:row.op_key})});
-  if(!response.ok)throw new Error('journal_reconciliation_unavailable');
-  const outcome=await response.json<Outcome>();
-  if(!['success','failed','unknown'].includes(outcome.status))throw new Error('journal_reconciliation_invalid');
-  await persistOutcome(e,row.op_key,row.method,outcome,true,responseTiming(response,started));
- }
+ for(const row of rows)await reconcileJournal(e,row.op_key,row.method);
  return rows.length;
 }
 export async function call<T = any>(e: Env,key: string,method: string,params: Params,guard?:IssueGuard): Promise<Outcome<T>> {

@@ -1,11 +1,13 @@
 import type {Env, Job, MessageRow, Params, TGMessage, TGUpdate, UserRow} from './types';
 import {all, audit, enqueue, now, one, run, setting, stmt, user, wakeWork} from './db';
-import {call, notify, RetryLater, type IssueGuard, type Outcome} from './operations';
+import {call, notify, recoverIssuedDelete, RetryLater, type IssueGuard, type Outcome} from './operations';
 import {ensureThread, ensureUser, scheduleCard, ensureInitialCardReady} from './admin';
 import {matchBlockRules} from './block-rules';
 import {setBlocked} from './moderation';
 import {DEFAULT_FIXED_TEXT} from './settings';
+import {deletionNotice,deletionReasons,deletionResult,validPrivateRow,type DeletionResult} from './deletion';
 import {syncReceipt} from './receipts';
+import {commitEdit,planHistory,sameMedia} from './edit-history';
 import {internalForward, admittedBindingMatches, albumMemberBindingMatches,privateAdmissionMatches} from './security';
 import {bindRetryNotice, deliveryRetryButton, latestDelivery, type DeliveryAttempt} from './delivery-retry';
 export {handleReaction} from './receipts';
@@ -36,7 +38,7 @@ async function sealModerationDecision(e:Env,job:Job,members?:number[]) {
 
 function media(m: TGMessage): Params | null {
   const file = m.photo?.at(-1)?.file_id;
-  const entry = file ? ['photo', file] : m.video ? ['video', m.video.file_id] : m.audio ? ['audio', m.audio.file_id] : m.document ? ['document', m.document.file_id] : m.animation ? ['animation', m.animation.file_id] : null;
+  const entry = file ? ['photo', file] : m.video ? ['video', m.video.file_id] : m.audio ? ['audio', m.audio.file_id] : m.animation ? ['animation', m.animation.file_id] : m.document ? ['document', m.document.file_id] : null;
   if (!entry) return null;
   return {type: entry[0], media: entry[1], ...(m.caption !== undefined ? {caption: m.caption} : {}), ...(m.caption_entities ? {caption_entities: m.caption_entities} : {})};
 }
@@ -68,7 +70,7 @@ async function reconcileBlockedInbound(e:Env,row:MessageRow,waitUntil?:WaitUntil
     if(!batch)return false;
     const members=await all<MessageRow>(e,"SELECT * FROM messages WHERE id IN (SELECT value FROM json_each(?)) AND user_id=? AND direction='in' AND epoch=? ORDER BY source_id",batch.members,row.user_id,e.RECOVERY_EPOCH);
     const mapping=outcome.status==='success'&&Array.isArray(outcome.result)?outcome.result.map(knownMessageId):[];
-    if(outcome.status==='success'&&(members.length!==delivery.members.length||mapping.length!==members.length||mapping.some(id=>id===null)))outcome={status:'unknown',reason:'相册恢复结果无法完整对应，禁止猜测映射或重发'};
+    if(outcome.status==='success'&&(members.length!==delivery.members.length||mapping.length!==members.length||mapping.some(id=>id===null)||new Set(mapping).size!==members.length))outcome={status:'unknown',reason:'相册恢复结果无法完整对应，禁止猜测映射或重发'};
     const cancelled=outcome.status==='failed'&&outcome.reason==='cancelled_by_state';
     await e.DB.batch([
       ...members.map((member,index)=>stmt(e,'UPDATE messages SET delivery=?,admin_id=COALESCE(?,admin_id),thread_id=? WHERE id=?',cancelled?'blocked':outcome.status,outcome.status==='success'?mapping[index]:null,batch.thread_id,member.id)),
@@ -131,9 +133,10 @@ async function replyParameters(e: Env, row: MessageRow, m: TGMessage,waitUntil?:
   // messages. It has no business quote to map or missing-quote audit to wake.
   if (row.direction === 'out' && m.is_topic_message && m.message_thread_id === row.thread_id && m.reply_to_message.message_id === m.message_thread_id && m.reply_to_message.forum_topic_created && !('quote' in m) && !('external_reply' in m)) return {};
   const column = row.direction === 'in' ? 'private_id' : 'admin_id';
-  const target = await one<MessageRow>(e, `SELECT * FROM messages WHERE user_id=? AND ${column}=? ORDER BY id DESC LIMIT 1`, row.user_id, m.reply_to_message.message_id);
+  const targets = await all<MessageRow>(e, `SELECT * FROM messages WHERE user_id=? AND ${column}=? LIMIT 2`, row.user_id, m.reply_to_message.message_id);
+  const target = targets.length===1 ? targets[0] : null;
   const targetId = row.direction === 'in' ? target?.admin_id : target?.private_id;
-  if (!target || !targetId || target.tombstone || target.deletion !== 'none' || target.thread_id !== row.thread_id) {
+  if (!target || !targetId || !validPrivateRow(e,target) || target.delivery!=='success' || target.tombstone || target.deletion !== 'none' || target.thread_id !== row.thread_id) {
     await audit(e, 'reply_fallback', {message: row.id, reason: '映射缺失、目标已删除或不属于当前话题'},waitUntil);
     return {};
   }
@@ -148,23 +151,35 @@ async function copyOne(e: Env, row: MessageRow, m: TGMessage, u: UserRow, retry?
   // Save routing before issuing a request so a returned result can be recovered
   // against the actual destination even after a concurrent binding switch.
   if (row.thread_id === null) await run(e, 'UPDATE messages SET thread_id=? WHERE id=?', targetThread, row.id);
-  const params: Params = {chat_id: chatId, from_chat_id: row.source_chat, message_id: row.source_id};
+  // A server-side copy can already contain a later, not-yet-moderated edit.
+  // Freeze inbound text/caption at admission. Preserve a pre-upgrade operation's
+  // method for journal recovery, including a prior reply fallback.
+  const baseKey = retry?.op_key??`send:${row.id}`;
+  const prior = await all<{op_key:string;method:string}>(e,'SELECT op_key,method FROM operations WHERE op_key IN (?,?)',`${e.RECOVERY_EPOCH}:${baseKey}`,`${e.RECOVERY_EPOCH}:${baseKey}:without-reply`);
+  const fallback = prior.find(p=>p.op_key.endsWith(':without-reply'));
+  const sendKey = fallback?`${baseKey}:without-reply`:baseKey;
+  const snapshot=row.direction==='in' && m.text!==undefined && (fallback??prior[0])?.method!=='copyMessage';
+  const method=snapshot?'sendMessage':'copyMessage';
+  const params: Params = snapshot
+    ? {chat_id:chatId,text:m.text,entities:m.entities,link_preview_options:{is_disabled:true}}
+    : {chat_id: chatId, from_chat_id: row.source_chat, message_id: row.source_id};
+  if(row.direction==='in' && !m.text && (media(m)||m.voice)) {
+    params.caption=m.caption??'';
+    params.caption_entities=m.caption_entities;
+  }
   if (row.direction === 'in') params.message_thread_id = targetThread;
   Object.assign(params, await replyParameters(e, {...row, thread_id: targetThread}, m,waitUntil));
   const guard = {messageIds: [row.id], threadVersion: {userId: u.tgid, version: retry?.binding_version??u.binding_version, threadId: targetThread ?? undefined},...(row.direction==='in'?{unblockedUser:u.tgid}:{}),...(retry?{deliveryRetry:{messageId:row.id,attempt:retry.attempt,actorId:retry.actor_id,userId:retry.user_id,threadId:retry.thread_id,bindingVersion:retry.binding_version,priorOpKey:retry.prior_op_key}}:{})};
-  const baseKey = retry?.op_key??`send:${row.id}`;
   // A previously issued no-reply fallback remains the authoritative attempt
   // even if the quoted target disappeared before this job resumed.
-  const fallback = await one(e,'SELECT op_key FROM operations WHERE op_key=?',`${e.RECOVERY_EPOCH}:${baseKey}:without-reply`);
-  const sendKey = fallback?`${baseKey}:without-reply`:baseKey;
   if (fallback) delete params.reply_parameters;
-  let outcome = await call(e, sendKey, 'copyMessage', params, guard);
+  let outcome = await call(e, sendKey, method, params, guard);
   // Reply targets can disappear after the mapping check. Telegram explicitly rejected
   // this request, so a single fallback without a reply cannot duplicate delivery.
   if (outcome.status === 'failed' && /reply.*(?:not found|deleted)|message to be replied not found/i.test(outcome.reason) && params.reply_parameters) {
     delete params.reply_parameters;
     await audit(e, 'reply_fallback', {message: row.id, reason: 'Telegram 拒绝引用目标'},waitUntil);
-    outcome = await call(e, `${baseKey}:without-reply`, 'copyMessage', params, guard);
+    outcome = await call(e, `${baseKey}:without-reply`, method, params, guard);
   }
   const id = outcome.status === 'success' ? knownMessageId(outcome.result) : null;
   if (outcome.status === 'success' && id === null) outcome = {status: 'unknown', reason: 'Telegram 返回缺少有效消息 ID'};
@@ -209,7 +224,7 @@ async function albumStatus(e: Env, row: MessageRow, deleting: boolean, scope: st
     // retain a legacy successful mark from before receipt tracking existed.
     if (deleting || row.direction === 'out') await syncReceipt(e, anchor.id, deleting && row.direction === 'out', waitUntil);
     const unknown = rows.filter(r => deleting ? r.deletion === 'unknown' : r.delivery === 'unknown').length;
-    await notify(e, `${scope}:album-summary:${success}:${unknown}:${rows.length}`, anchor.thread_id, `相册${deleting ? '删除' : '投递'}：已确认${success}/${rows.length}，未知${unknown}，其余${rows.length - success - unknown}。${deleting ? '仅处理选定条目，群内原件和历史保留。' : ''}`);
+    await (deleting?deletionNotice:notify)(e, `${scope}:album-summary:${success}:${unknown}:${rows.length}`, anchor.thread_id, `相册${deleting ? '删除' : '投递'}：已确认${success}/${rows.length}，未知${unknown}，其余${rows.length - success - unknown}。${deleting ? '仅处理选定条目，群内原件和历史保留。' : ''}`);
   }
 }
 
@@ -272,7 +287,7 @@ async function album(e: Env, job: Job, row: MessageRow, m: TGMessage, u: UserRow
     // the Bot journal can still return an already confirmed batch mapping.
     let outcome = await call(e, batchKey, 'sendMediaGroup', params, {messageIds: members.map(r => r.id), threadVersion: {userId: u.tgid, version: admitted ? u.binding_version : -1, threadId: targetThread ?? undefined},...(row.direction==='in'?{unblockedUser:u.tgid}:{})});
     const ids = outcome.status === 'success' && Array.isArray(outcome.result) ? outcome.result.map(knownMessageId) : [];
-    if (outcome.status === 'success' && (ids.length !== members.length || ids.some(id => id === null))) outcome = {status: 'unknown', reason: '相册返回数量或消息 ID 无法对应，禁止猜测映射或重发'};
+    if (outcome.status === 'success' && (ids.length !== members.length || ids.some(id => id === null) || new Set(ids).size!==members.length)) outcome = {status: 'unknown', reason: '相册返回数量或消息 ID 无法对应，禁止猜测映射或重发'};
     await e.DB.batch([
       ...members.map((member, i) => stmt(e, 'UPDATE messages SET delivery=?,admin_id=COALESCE(?,admin_id),private_id=COALESCE(?,private_id),thread_id=? WHERE id=?', outcome.status === 'failed' && outcome.reason === 'cancelled_by_state' ? 'suppressed' : outcome.status, row.direction === 'in' && outcome.status === 'success' ? ids[i] : null, row.direction === 'out' && outcome.status === 'success' ? ids[i] : null, targetThread, member.id)),
       stmt(e, "UPDATE media_batches SET state='done' WHERE batch_key=?", batchKey),
@@ -290,29 +305,74 @@ async function edit(e: Env, job: Job, row: MessageRow | null, m: TGMessage, u: U
     await run(e, "UPDATE jobs SET state='waiting',due_at=? WHERE id=?", now() + 1000, job.id);
     return;
   }
-  if (row.tombstone || row.deletion !== 'none' || row.delivery !== 'success' || row.thread_id !== u.thread_id || (row.direction === 'in' && u.blocked)) return;
+  const inbound=row.direction==='in';
+  if (row.tombstone || row.deletion !== 'none' || row.delivery !== 'success' || row.thread_id !== u.thread_id || !row.thread_id ||
+      row.user_id!==u.tgid || !row.admin_id || !row.private_id || (inbound && u.blocked)) return;
   const previous = JSON.parse(row.payload) as TGMessage;
   const updateId = sourceVersion(job);
   const editDate = m.edit_date ?? m.date;
   const previousDate = previous.edit_date ?? previous.date;
-  if (editDate < previousDate || (editDate === previousDate && updateId < row.version)) return;
-  await run(e, 'UPDATE messages SET version=?,payload=? WHERE id=?', updateId, JSON.stringify(m), row.id);
-  const params: Params = {chat_id: row.direction === 'in' ? e.ADMIN_CHAT_ID : u.tgid, message_id: row.direction === 'in' ? row.admin_id : row.private_id};
+  if (editDate < previousDate || (editDate === previousDate && updateId <= row.version)) return;
+  const key=`edit:${row.id}:${updateId}`;
+  const plan=inbound?await planHistory(e,row,previous,m):null;
+  if(inbound&&!plan) {
+    // Advance the ordering watermark even for a redundant Telegram update.
+    await commitEdit(e,row,m,updateId);
+    return;
+  }
+  const params: Params = {chat_id: inbound ? e.ADMIN_CHAT_ID : u.tgid, message_id: inbound ? row.admin_id : row.private_id};
+  const guard:IssueGuard={messageIds:[row.id],threadVersion:{userId:u.tgid,version:u.binding_version,threadId:row.thread_id},...(inbound?{unblockedUser:u.tgid}:{})};
   let method: string;
-  if (m.text !== undefined) {method = 'editMessageText'; params.text = m.text; if (m.entities) params.entities = m.entities;}
-  else {
-    const inputMedia = media(m);
-    if (inputMedia) {method = 'editMessageMedia'; params.media = inputMedia;}
-    else if (m.caption !== undefined) {method = 'editMessageCaption'; params.caption = m.caption; if (m.caption_entities) params.caption_entities = m.caption_entities;}
-    else {await audit(e, 'edit_unsupported', {message: row.id},waitUntil); await notify(e, `edit:${row.id}:${updateId}:unsupported`, row.thread_id, '该消息类型不支持编辑同步；保留已有副本。'); return;}
+  if (m.text !== undefined) {
+    method='editMessageText';
+    params.text=plan?.display.text??m.text;
+    params.entities=plan?.display.entities??m.entities;
+    if(inbound)params.link_preview_options={is_disabled:true};
+  } else {
+    const caption=plan?.display.text??m.caption??'';
+    const caption_entities=plan?.display.entities??m.caption_entities;
+    const inputMedia=media(m);
+    if(inputMedia && !sameMedia(previous,m)) {
+      method='editMessageMedia';
+      params.media={...inputMedia,caption,caption_entities};
+    } else if(inputMedia || m.voice || m.caption!==undefined || previous.caption!==undefined) {
+      method='editMessageCaption';
+      Object.assign(params,{caption,caption_entities});
+    } else {
+      await audit(e,'edit_unsupported',{message:row.id},waitUntil);
+      await notify(e,key+':unsupported',row.thread_id,'该消息类型不支持编辑同步，保留已有副本。');
+      return;
+    }
   }
-  const outcome = await call(e, `edit:${row.id}:${updateId}`, method, params, {messageIds: [row.id], threadVersion: {userId: u.tgid, version: u.binding_version, threadId: row.thread_id ?? undefined},...(row.direction==='in'?{unblockedUser:u.tgid}:{})});
-  if (outcome.status === 'failed' && outcome.reason === 'cancelled_by_state') return;
-  if (outcome.status === 'failed' && /message is not modified/i.test(outcome.reason)) return;
-  if (outcome.status !== 'success') {
-    await audit(e, `edit_${outcome.status}`, {message: row.id, code: outcome.code},waitUntil);
-    await notify(e, `edit:${row.id}:${updateId}:notice`, row.thread_id, outcome.status === 'unknown' ? '发生未知情况：编辑同步结果未知，不会重发原消息。' : `编辑未同步：${outcome.reason}`);
+  let outcome=await call(e,key,method,params,guard);
+  // Retry only explicit entity validation failures. Never retry an unknown
+  // effect. Preserve our own strike even when a custom source entity is invalid.
+  if(plan && outcome.status==='failed' && outcome.code===400 && /entit|custom emoji/i.test(outcome.reason)) {
+    const safe=plan.display.entities.filter(entity=>entity.type==='strikethrough'&&entity.offset===0&&plan.retired&&!plan.archive);
+    if(params.media)(params.media as Params).caption_entities=safe;
+    else params[method==='editMessageText'?'entities':'caption_entities']=safe;
+    outcome=await call(e,key+':format',method,params,guard);
   }
+  if(outcome.status==='failed'&&outcome.reason==='cancelled_by_state')return;
+  let archiveStatus:string|undefined;
+  if(plan?.archive) {
+    const archived=await call(e,key+':history','sendMessage',{
+      chat_id:e.ADMIN_CHAT_ID,message_thread_id:row.thread_id,
+      reply_parameters:{message_id:row.admin_id},protect_content:true,
+      link_preview_options:{is_disabled:true},...plan.archive
+    },guard);
+    if(archived.status==='failed'&&archived.reason==='cancelled_by_state')return;
+    archiveStatus=archived.status;
+    if(archiveStatus!=='success') {
+      await audit(e,'edit_history_exception',{message:row.id,status:archiveStatus},waitUntil);
+      await notify(e,key+':history-notice',row.thread_id,archiveStatus==='unknown'?'超长编辑历史的展示结果未知，已保留记录，不会重复发送。':'超长编辑历史未能展示，已保留记录。');
+    }
+  }
+  if(outcome.status!=='success' && !/message is not modified/i.test(outcome.reason)) {
+    await notify(e,key+':notice',row.thread_id,outcome.status==='unknown'?'编辑同步结果未知，不会重发原消息。':'编辑未同步，请检查目标消息、格式或机器人权限。');
+    await audit(e,`edit_${outcome.status}`,{message:row.id,code:outcome.code},waitUntil);
+  }
+  await commitEdit(e,row,m,updateId,plan,archiveStatus);
 }
 
 async function fixedReply(e: Env, row: MessageRow, m: TGMessage, command: string,waitUntil?:WaitUntil) {
@@ -416,7 +476,7 @@ export async function handleMessage(e: Env, job: Job, m: TGMessage, edited: bool
 }
 
 async function recoverPrivateTarget(e: Env, row: MessageRow): Promise<void> {
-  if (row.private_id || row.direction === 'in') return;
+  if (row.private_id || row.direction === 'in' || row.epoch!==e.RECOVERY_EPOCH) return;
   const {key,method,members:memberIds} = await latestDelivery(e,row);
   if (!await one(e, 'SELECT op_key FROM operations WHERE op_key=?', `${e.RECOVERY_EPOCH}:${key}`)) return;
   // The row is tombstoned before this call. Existing DO/D1 journal results can
@@ -426,43 +486,77 @@ async function recoverPrivateTarget(e: Env, row: MessageRow): Promise<void> {
   if (outcome.status === 'success') {
     if (memberIds) {
       const results = Array.isArray(outcome.result) ? outcome.result.map(knownMessageId) : [];
-      if (results.length === memberIds.length && results.every(x => x !== null)) id = results[memberIds.indexOf(row.id)] ?? null;
+      if (results.length === memberIds.length && results.every(x => x !== null) && new Set(results).size===memberIds.length) id = results[memberIds.indexOf(row.id)] ?? null;
     } else id = knownMessageId(outcome.result);
   }
   if (id !== null) {row.private_id = id; row.delivery = 'success'; await run(e, "UPDATE messages SET private_id=?,delivery='success' WHERE id=?", id, row.id);}
   else if (outcome.status === 'unknown' || outcome.status === 'success') {row.delivery = 'unknown'; await run(e, "UPDATE messages SET delivery='unknown' WHERE id=?", row.id);}
 }
 
-async function deleteRow(e: Env, row: MessageRow, opKey: string,guard?:IssueGuard,waitUntil?:WaitUntil): Promise<string> {
-  if (row.deletion === 'deleted' || row.deletion === 'unknown') return row.deletion;
-  await run(e, 'UPDATE messages SET tombstone=1 WHERE id=?', row.id);
-  await recoverPrivateTarget(e, row);
-  if (!row.private_id) {
-    const result = row.delivery === 'unknown' || row.delivery === 'success' ? 'unknown' : 'unavailable';
-    await run(e, 'UPDATE messages SET deletion=? WHERE id=?', result, row.id);
-    return result;
+async function deleteRow(e:Env,row:MessageRow,opKey:string,guard?:IssueGuard,waitUntil?:WaitUntil):Promise<DeletionResult> {
+  if(row.deletion==='deleted'||row.deletion==='unknown')return row.deletion;
+  if(!validPrivateRow(e,row))return 'conflict';
+  const operation=`${e.RECOVERY_EPOCH}:${opKey}`;
+  // A different command/clear must not issue a second delete after an
+  // interruption between recording the external effect and updating messages.
+  if(row.deletion_op && row.deletion_op!==operation) {
+    const previous=await one<{phase:string;result:string|null}>(e,"SELECT phase,result FROM operations WHERE op_key=? AND method='deleteMessage'",row.deletion_op);
+    if(previous && previous.phase!=='failed' && previous.phase!=='prepared') {
+      const journal=previous.phase==='issued'?await recoverIssuedDelete(e,row.deletion_op):null;
+      if(journal?.status!=='failed') {
+        const confirmed=journal?journal.status==='success'&&journal.result===true:previous.phase==='success'&&previous.result==='true';
+        const saved=confirmed?'deleted':'unknown';
+        await run(e,'UPDATE messages SET deletion=? WHERE id=? AND deletion_op=?',saved,row.id,row.deletion_op);
+        return saved;
+      }
+    }
   }
-  const outcome = await call(e, opKey, 'deleteMessage', {chat_id: row.user_id, message_id: row.private_id},guard);
-  // A final binding rejection never reached Telegram. Preserve the tombstone:
-  // an ingress-confirmed clear may now own it, so reverting it could revive
-  // content that the independent snapshot has already locked.
-  if(outcome.status==='failed'&&outcome.reason==='cancelled_by_state')return 'cancelled';
-  const result = outcome.status === 'success' && outcome.result === true ? 'deleted' : outcome.status === 'unknown' || outcome.status === 'success' ? 'unknown' : /can't be deleted|cannot be deleted|message to delete not found|not enough rights/i.test(outcome.reason) ? 'unavailable' : 'failed';
-  await run(e, 'UPDATE messages SET deletion=? WHERE id=?', result, row.id);
-  if (result !== 'deleted') await audit(e, 'deletion_exception', {message: row.id, result, ...(outcome.status !== 'success' ? {code: outcome.code, reason: outcome.reason} : {})},waitUntil);
+  const claimed=await run(e,`UPDATE messages SET tombstone=1,deletion_op=? WHERE id=? AND user_id=? AND private_id IS ?
+    AND deletion_op IS ? AND deletion NOT IN ('deleted','unknown')`,operation,row.id,row.user_id,row.private_id,row.deletion_op??null);
+  if(!claimed.meta.changes)return 'cancelled';
+  await recoverPrivateTarget(e,row);
+  let result:DeletionResult;
+  let code:number|undefined;
+  if(!row.private_id) {
+    result=row.delivery==='unknown'?'unknown':row.delivery==='success'?'conflict':'unavailable';
+  } else if(!Number.isSafeInteger(row.private_id)||row.private_id<=0||
+    await one(e,'SELECT id FROM messages WHERE user_id=? AND private_id=? AND id!=? LIMIT 1',row.user_id,row.private_id,row.id)) {
+    result='conflict';
+  } else {
+    const outcome=await call(e,opKey,'deleteMessage',{chat_id:row.user_id,message_id:row.private_id},{...guard,deletionRow:row.id});
+    result=await deletionResult(e,row,outcome);
+    if(outcome.status!=='success')code=outcome.code;
+  }
+  // Never release the lock on cancellation. A parallel clear may already
+  // have captured this row and an unissued request is not a confirmed delete.
+  if(result!=='cancelled')await run(e,'UPDATE messages SET deletion=? WHERE id=? AND deletion_op=?',result,row.id,operation);
+  if(result!=='deleted'&&result!=='unavailable')await audit(e,'deletion_exception',{message:row.id,result,code},waitUntil);
   return result;
 }
 
 export async function deleteSingle(e: Env, job: Job, m: TGMessage, u: UserRow,waitUntil?:WaitUntil): Promise<void> {
-  if (!authorised(e, m) || m.message_thread_id !== u.thread_id || !m.reply_to_message || !await admittedBindingMatches(e, job, m, u)) return;
-  if (String(m.reply_to_message.chat.id) !== e.ADMIN_CHAT_ID || m.reply_to_message.message_thread_id !== undefined && m.reply_to_message.message_thread_id !== u.thread_id) return;
-  const row = await one<MessageRow>(e, 'SELECT * FROM messages WHERE user_id=? AND admin_id=? AND thread_id=? ORDER BY id DESC LIMIT 1', u.tgid, m.reply_to_message.message_id, u.thread_id);
-  if (!row) {await notify(e, `sc:${job.id}:missing`, u.thread_id, '无法删除：新系统没有这条消息的用户端映射。'); return;}
-  const result = await deleteRow(e, row, `delete:${row.id}:${job.id}`,{threadVersion:{userId:u.tgid,version:u.binding_version,threadId:u.thread_id??undefined}},waitUntil);
-  if(result==='cancelled')return;
+  if(!authorised(e,m))return;
+  const feedback=(reason:string)=>deletionNotice(e,`sc:${job.id}:result`,m.message_thread_id??null,reason);
+  const reply=m.reply_to_message;
+  if(!u.thread_id||m.message_thread_id!==u.thread_id||!await admittedBindingMatches(e,job,m,u))
+    return feedback('未删除：绑定已变化，请在当前有效用户话题重新确认。');
+  if(m.external_reply || reply && (String(reply.chat.id)!==e.ADMIN_CHAT_ID ||
+    reply.message_thread_id!==undefined && reply.message_thread_id!==u.thread_id))
+    return feedback('未删除：引用不属于当前群组或话题，请直接回复本话题中的目标消息。');
+  if(!reply||reply.forum_topic_created||reply.message_id===u.thread_id)
+    return feedback('未删除：请先回复要撤回的那一条业务消息，再单独发送 /sc。');
+  const matches=await all<MessageRow>(e,'SELECT * FROM messages WHERE admin_id=? LIMIT 2',reply.message_id);
+  const row=matches[0];
+  if(!row || row.user_id!==u.tgid || row.thread_id!==u.thread_id || row.business!==1 || !['in','out'].includes(row.direction))
+    return feedback('未删除：当前话题没有这条消息的用户端映射。请回复原业务消息，不要回复资料卡、历史补充或命令。');
+  if(matches.length!==1||!validPrivateRow(e,row))return feedback('未删除：消息映射冲突，已停止操作。');
+  const key=`delete:${row.id}:${job.id}`;
+  const repeated=row.deletion==='deleted'&&row.deletion_op!==`${e.RECOVERY_EPOCH}:${key}`;
+  const result=await deleteRow(e,row,key,{threadVersion:{userId:u.tgid,version:u.binding_version,threadId:u.thread_id}},waitUntil);
+  if (!row.media_group) await syncReceipt(e,row.id,false,waitUntil);
+  if(repeated)return feedback('这条私聊消息此前已确认删除，未重复操作。');
   if (row.media_group) await albumStatus(e, row, true, `delete:${job.id}`,waitUntil);
-  else if (result === 'deleted' && row.admin_id) await syncReceipt(e, row.id,false,waitUntil);
-  if (result !== 'deleted') await notify(e, `sc:${job.id}:result`, u.thread_id, result === 'unknown' ? '发生未知情况：删除结果未知，未标记为成功。' : result === 'unavailable' ? '未删除：消息不存在、超过限制、权限不足或没有已确认的私聊目标。' : '未删除：Telegram 明确拒绝，请查看异常记录。');
+  if(result!=='deleted')await feedback((result==='unknown'?'删除':'未删除：')+deletionReasons[result]+'。');
 }
 
 /** Only an ingress-captured, tombstoned snapshot may be cleared. */
@@ -475,9 +569,9 @@ export async function clearConversation(e: Env, job: Job, u: UserRow, batchId?: 
   let processedThrough: number | undefined;
   for (const item of items) {
     const row = await one<MessageRow>(e, 'SELECT * FROM messages WHERE id=? AND user_id=?', item.message_id, u.tgid);
-    const result = row ? await deleteRow(e, row, `clear:${batchId}:${row.id}`,undefined,waitUntil) : 'unavailable';
+    const result = row?.tombstone ? await deleteRow(e, row, `clear:${batchId}:${row.id}`,undefined,waitUntil) : 'conflict';
+    if (row?.admin_id && !row.media_group && row.tombstone) await syncReceipt(e, row.id,false,waitUntil);
     await run(e, 'UPDATE deletion_items SET result=? WHERE batch_id=? AND message_id=?', result, batchId, item.message_id);
-    if (row?.admin_id && !row.media_group && result === 'deleted') await syncReceipt(e, row.id,false,waitUntil);
     processedThrough = item.message_id;
     // Yield only after the external result and this item are durable. Never
     // interrupt an in-flight deletion or reuse the unprocessed selection tail.
@@ -490,10 +584,12 @@ export async function clearConversation(e: Env, job: Job, u: UserRow, batchId?: 
   }
   // Recalculate all affected albums once the batch has a final result, including
   // albums that crossed the bounded continuation between jobs.
-  const albumRows = await all<MessageRow>(e, 'SELECT m.* FROM messages m JOIN deletion_items d ON d.message_id=m.id WHERE d.batch_id=? AND m.media_group IS NOT NULL GROUP BY m.source_chat,m.media_group', batchId);
-  for (const row of albumRows) await albumStatus(e, row, true, `clear:${batchId}`,waitUntil);
+  const albumRows = await all<MessageRow>(e, 'SELECT m.* FROM messages m JOIN deletion_items d ON d.message_id=m.id WHERE d.batch_id=? AND m.user_id=? AND m.media_group IS NOT NULL GROUP BY m.source_chat,m.media_group', batchId,u.tgid);
+  for (const row of albumRows) await albumStatus(e, row, true, `clear:${batchId}:${row.id}`,waitUntil);
   const counts = await all<{result: string; n: number}>(e, 'SELECT result,COUNT(*) n FROM deletion_items WHERE batch_id=? GROUP BY result', batchId);
   const count = (result: string) => counts.find(r => r.result === result)?.n ?? 0;
-  await notify(e, `clear:${batchId}:summary`, u.thread_id, `清空已处理：确认删除 ${count('deleted')}；明确失败 ${count('failed')}；不可删除/未发送 ${count('unavailable')}；结果未知 ${count('unknown')}。确认后新消息不在本次范围内。旧系统未记录历史无法追溯，数量未知。管理员历史和话题保留。`);
+  const details=counts.filter(c=>!['deleted','unknown'].includes(c.result))
+    .map(c=>`${deletionReasons[c.result as DeletionResult]??'未删除'} ${c.n}`).join('，');
+  await deletionNotice(e, `clear:${batchId}:summary`, u.thread_id, `清空已处理：确认删除 ${count('deleted')}，结果未知 ${count('unknown')}${details?'，'+details:''}。确认后新消息不在本次范围内。旧系统未记录历史无法追溯，数量未知。管理员历史和话题保留。`);
   await run(e, "UPDATE deletion_batches SET state='done' WHERE id=?", batchId);
 }

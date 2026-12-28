@@ -74,7 +74,7 @@ describe('bounded clear turns preserve the snapshot while yielding the user queu
   // The newly delivered message may reserve the real Bot's global rate slot.
   // Resume its durable alarm only when that slot is eligible again.
   for(let turn=0;turn<5&&(await one<{state:string}>(e,'SELECT state FROM deletion_batches WHERE id=?',batchId))?.state!=='done';turn++){clock+=1050;await wake();}
-  expect(requests.filter(r=>['deleteMessage','answerCallbackQuery','copyMessage'].includes(r.method)).map(r=>r.method==='deleteMessage'?`delete:${r.params.message_id}`:r.method)).toEqual(['delete:1','answerCallbackQuery','copyMessage','delete:2','delete:3']);
+  expect(requests.filter(r=>['deleteMessage','answerCallbackQuery'].includes(r.method)||r.method==='sendMessage'&&r.params.text==='after snapshot').map(r=>r.method==='deleteMessage'?`delete:${r.params.message_id}`:r.method)).toEqual(['delete:1','answerCallbackQuery','sendMessage','delete:2','delete:3']);
   expect(await one(e,'SELECT used FROM callback_actions WHERE token=?',target)).toEqual({used:-1});
   expect(await one(e,"SELECT delivery,tombstone,deletion FROM messages WHERE source_id=1000")).toEqual({delivery:'success',tombstone:0,deletion:'none'});
   expect(await one(e,'SELECT state FROM deletion_batches WHERE id=?',batchId)).toEqual({state:'done'});

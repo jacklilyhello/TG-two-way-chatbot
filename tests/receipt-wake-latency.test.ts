@@ -164,12 +164,12 @@ describe('first-contact delivery and asynchronous card ordering',()=>{
    const {method,params}=JSON.parse(String(init.body)) as {method:string;params:Params};
    methods.push(method);
    if(method==='getUserProfilePhotos')await avatarGate;
-   const result=method==='getChat'?{id:20001,first_name:'Synthetic'}:method==='createForumTopic'?{message_thread_id:40}:method==='copyMessage'?{message_id:Number(params.message_id)+1000}:method==='getUserProfilePhotos'?{photos:[]}:method==='sendMessage'?{message_id:700}:true;
+   const result=method==='getChat'?{id:20001,first_name:'Synthetic'}:method==='createForumTopic'?{message_thread_id:40}:method==='getUserProfilePhotos'?{photos:[]}:method==='sendMessage'?{message_id:params.text==='test 21'?1021:params.text==='test 22'?1022:700}:true;
    return Response.json({status:'success',result});
   }})} as unknown as DurableObjectNamespace;
   const pending:Promise<unknown>[]=[],wake=conversation(e,pending);
   await wake();
-  expect(methods).toEqual(['getChat','createForumTopic','sendMessage','pinChatMessage','copyMessage']);
+  expect(methods).toEqual(['getChat','createForumTopic','sendMessage','pinChatMessage','sendMessage']);
   expect(await one(e,'SELECT first_contact,thread_id,binding_version,card_id FROM users WHERE tgid=\'20001\'')).toEqual({first_contact:100000,thread_id:40,binding_version:1,card_id:700});
   const card=(await one<Job>(e,"SELECT * FROM jobs WHERE kind='card'"))!;
   let cardDone=false;
@@ -183,8 +183,8 @@ describe('first-contact delivery and asynchronous card ordering',()=>{
   await accept(e,update(22));await wake();await Promise.all(pending);
   expect(await one(e,"SELECT first_contact,thread_id FROM users WHERE tgid='20001'")).toEqual({first_contact:100000,thread_id:40});
   expect(methods.filter(method=>method==='createForumTopic')).toHaveLength(1);
-  expect(methods.filter(method=>method==='sendMessage')).toHaveLength(1);
-  expect(methods.filter(method=>method==='copyMessage')).toHaveLength(2);
+  expect(methods.filter(method=>method==='sendMessage')).toHaveLength(3);
+  expect(methods.filter(method=>method==='copyMessage')).toHaveLength(0);
   expect(vi.mocked(fetch)).not.toHaveBeenCalled();
  });
 

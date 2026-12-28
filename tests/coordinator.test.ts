@@ -37,7 +37,7 @@ describe('durable scheduling',()=>{
   vi.mocked(fetch).mockImplementation(async request=>{
    const path=new URL(String(request)).pathname;
    if(path.endsWith('/getUserProfilePhotos'))return Response.json({ok:true,result:{photos:[]}});
-   if(path.endsWith('/copyMessage'))return Response.json({ok:true,result:{message_id:701}});
+   if(path.endsWith('/sendMessage'))return Response.json({ok:true,result:{message_id:701}});
    throw new Error('Unexpected outbound method');
   });
   const stub=e.CONVERSATIONS.get(e.CONVERSATIONS.idFromName('42'));

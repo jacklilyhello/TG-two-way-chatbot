@@ -2,6 +2,7 @@ import type {Env, Job, MessageRow} from './types';
 import {all, audit, now, one, run, setSetting, setting, stmt, wakeWork} from './db';
 import {call, RetryLater} from './operations';
 import {latestDelivery} from './delivery-retry';
+import {deletionNotice} from './deletion';
 
 export const SUCCESS_RECEIPT_MS = 10000;
 export const FAILURE_EMOJI = '😢';
@@ -141,6 +142,13 @@ export async function handleReaction(e: Env, job: Job,waitUntil?:(promise:Promis
   const success = outcome.status === 'success' && outcome.result === true;
   const status = outcome.status === 'success' && !success ? 'unknown' : outcome.status;
   const confirmedAt = success ? outcome.confirmedAt ?? now() : null;
+  if(!success && emoji==='👎' && p.attempt===3) {
+    // The notice has its own ledger key. A rate wait here can only read back
+    // the last marker result, never repeat the private deletion.
+    const row=await one<MessageRow>(e,'SELECT * FROM messages WHERE id=?',receipt.row_id);
+    if(row?.thread_id)await deletionNotice(e,`receipt:${p.adminId}:${p.version}:notice`,row.thread_id,
+      `私聊端已确认删除，但 👎 回执${status==='unknown'?'结果未知':'设置失败'}。请检查群组反应权限，无需再次撤回。`);
+  }
   const statements = [stmt(e, 'INSERT OR IGNORE INTO receipt_events(admin_id,version,action,attempt,status,confirmed_at,created_at) VALUES(?,?,?,?,?,?,?)',p.adminId,p.version,p.action,p.attempt,status,confirmedAt,now())];
   if (success) {
     if (p.action === 'apply') {

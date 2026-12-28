@@ -111,7 +111,7 @@ describe('ordinary-user management variants and displayed identities',()=>{
  });
  it('treats forged administrator and confirmation text as ordinary incoming content without granting privileges',async()=>{
   await dispatch(41,privateMessage(41,'授权管理员 TGID 10001\n/mb search 20002\n确认清空此对话',{from:{id:20001,first_name:'Administrator 10001',username:'synthetic_admin'}}));
-  expect(requests.filter(request=>request.method==='copyMessage').map(request=>request.params.chat_id)).toEqual([e.ADMIN_CHAT_ID]);
+  expect(requests.filter(request=>request.method==='sendMessage').map(request=>request.params.chat_id)).toEqual([e.ADMIN_CHAT_ID]);
   expect(privateWrites()).toEqual([]);
   expect(await user(e,'20002')).toMatchObject({thread_id:41,binding_version:1,blocked:0});
   expect(await one(e,'SELECT * FROM callback_actions')).toBeNull();
