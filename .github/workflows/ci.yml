@@ -59,11 +59,11 @@ jobs:
         shell: bash
         run: bash scripts/ci-workerd.sh
       - name: Probe isolated Worker and D1
-        run: timeout -k 10 50 node scripts/ci-worker-smoke.mjs
+        run: time timeout -k 10 50 node scripts/ci-worker-smoke.mjs
       - name: Check types and exercise the Worker pool
         run: |
           npm run typecheck
-          timeout -k 10 75 npm test -- tests/ingress.test.ts --reporter=verbose
+          time timeout -k 10 75 npm test -- tests/ingress.test.ts --reporter=verbose
           npm test
       - run: node --test scripts/*.node-test.mjs
       - run: npx tsc -p scripts/reliability-drill/tsconfig.json

@@ -20,14 +20,15 @@ curl --proto '=https' --fail --silent --show-error --retry 2 --max-time 90 \
   https://deb.debian.org/debian/pool/main/g/glibc/libc6_2.36-9+deb12u14_amd64.deb -o libc6.deb
 echo 'ba4f88f73dbc3ae9055f3c20f4523bfdbaf1ad13ff95e258924f77d20b4fbedf  libc6.deb' | sha256sum --check
 dpkg-deb -x libc6.deb .
-ln -s "$binary" workerd.bin
-cat > workerd <<'WRAPPER'
-#!/bin/bash
-set -eu
-libs="${0%/*}/lib/x86_64-linux-gnu"
-exec "$libs/ld-linux-x86-64.so.2" --library-path "$libs" \
-  "${0%/*}/workerd.bin" "$@"
-WRAPPER
+# Launch the executable directly, so /proc/self/exe still identifies workerd.
+# Rewrite only a private copy, never the npm installation or the host loader.
+curl --proto '=https' --fail --silent --show-error --retry 2 --max-time 90 \
+  https://deb.debian.org/debian/pool/main/p/patchelf/patchelf_0.12-1_amd64.deb -o patchelf.deb
+echo 'a68fd2237eea05ac3bfaa829e2281752c724b13bca54e8632f5a12ce22240783  patchelf.deb' | sha256sum --check
+dpkg-deb -x patchelf.deb .
+cp "$binary" workerd
 chmod 700 workerd
+libs="$runtime/lib/x86_64-linux-gnu"
+./usr/bin/patchelf --set-interpreter "$libs/ld-linux-x86-64.so.2" --set-rpath "$libs" workerd
 "$runtime/workerd" --version
 printf 'MINIFLARE_WORKERD_PATH=%s/workerd\n' "$runtime" >> "$GITHUB_ENV"

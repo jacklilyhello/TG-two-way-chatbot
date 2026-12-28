@@ -45,6 +45,8 @@ test('the workerd compatibility loader is verified, job-local and non-privileged
   assert.match(ci,/if: runner.environment == 'self-hosted'\s+shell: bash\s+run: bash scripts\/ci-workerd.sh/);
   assert.match(script,/mktemp -d "\$RUNNER_TEMP\//);
   assert.match(script,/[0-9a-f]{64}  libc6.deb' \| sha256sum --check\s+dpkg-deb -x libc6.deb \./);
+  assert.match(script,/[0-9a-f]{64}  patchelf.deb' \| sha256sum --check\s+dpkg-deb -x patchelf.deb \./);
+  assert.match(script,/cp "\$binary" workerd[\s\S]*patchelf --set-interpreter .* --set-rpath "\$libs" workerd/);
   assert.match(script,/MINIFLARE_WORKERD_PATH=/);
   assert.doesNotMatch(script,/LD_LIBRARY_PATH=|LD_PRELOAD=|\bsudo\b|\bdocker\b|\bapt(-get)?\b|dpkg -i/);
 });
