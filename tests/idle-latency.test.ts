@@ -63,7 +63,7 @@ describe('fewer database round trips without changing durable ordering',()=>{
    CONVERSATIONS:{idFromName:(key:string)=>key,get:()=>({fetch:async()=>{await gate;return new Response('ok');}})},
    BOT:{idFromName:()=>e.INSTANCE_ID,get:()=>({fetch:async(_url:string,init:RequestInit)=>{
     const {method,params}=JSON.parse(String(init.body));requests.push({method,params});
-    return Response.json({status:'success',result:method==='copyMessage'?{message_id:Number(params.message_id)+1000}:true});
+    return Response.json({status:'success',result:method==='sendMessage'?{message_id:params.text==='original'?1011:1012}:true});
    }})}
   } as unknown as Env;
   const state={storage:{get:async(key:string)=>values.get(key),put:async(key:string,value:unknown)=>{values.set(key,value);},setAlarm:async()=>{}},waitUntil:(promise:Promise<unknown>)=>{pending.push(promise);}} as unknown as DurableObjectState;
@@ -71,8 +71,9 @@ describe('fewer database round trips without changing durable ordering',()=>{
   try {
    const response=await coordinator.fetch(new Request('https://conversation/wake',{method:'POST',body:JSON.stringify({key:'20001'})}));
    expect(response.ok).toBe(true);
-   expect(requests.filter(r=>r.method==='copyMessage').map(r=>r.params.message_id)).toEqual([11,12]);
-   expect(requests.map(r=>r.method)).toEqual(['copyMessage','editMessageText','copyMessage']);
+   expect(requests.map(r=>r.params.text)).toEqual(['original','original\n\n编辑为：edited','next']);
+   expect(requests[1].params.message_id).toBe(1011);
+   expect(requests.map(r=>r.method)).toEqual(['sendMessage','editMessageText','sendMessage']);
    expect(await all(e,"SELECT state FROM jobs WHERE user_key='20001' ORDER BY id")).toEqual([{state:'done'},{state:'done'},{state:'done'}]);
    expect(await one(e,"SELECT state FROM jobs WHERE kind='card'")).toEqual({state:'pending'});
    expect(pending).toHaveLength(2);

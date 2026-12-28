@@ -1,4 +1,5 @@
-import type {Env,Params} from './types';
+import {validPrivateRow} from './deletion';
+import type {Env,MessageRow,Params} from './types';
 import type {Outcome,IssueGuard} from './operations';
 import {dueReceiptCleanup,receiptGuardValid} from './receipts';
 import {deliveryRetryGuardValid} from './delivery-retry';
@@ -108,6 +109,10 @@ export class BotCoordinator {
   const rateCheckedAt=Date.now();
   if(rateCheckedAt<due) return Response.json({due},{status:429,headers:!exempt&&backoffAt<=rateCheckedAt&&due-rateCheckedAt<=maxLocalWaitMs?{[localRateDueHeader]:String(due)}:{}});
   const checks:D1PreparedStatement[]=[];
+  const deletionIndex=guard?.deletionRow!==undefined?checks.push(this.env.DB.prepare(`SELECT id,user_id,source_chat,source_id,direction,private_id,admin_id FROM messages m
+    WHERE id=? AND user_id=? AND private_id=? AND deletion_op=? AND tombstone=1 AND deletion NOT IN ('deleted','unknown')
+    AND NOT EXISTS(SELECT 1 FROM messages other WHERE other.user_id=m.user_id AND other.private_id=m.private_id AND other.id!=m.id)`)
+    .bind(guard.deletionRow,chat,params.message_id,key))-1:-1;
   const hiddenIndex=guard?.messageIds?.length?checks.push(this.env.DB.prepare(`SELECT id FROM messages WHERE id IN (${guard.messageIds.map(()=>'?').join(',')}) AND tombstone=1 LIMIT 1`).bind(...guard.messageIds))-1:-1;
   const bindingIndex=guard?.threadVersion?checks.push(this.env.DB.prepare('SELECT binding_version,thread_id,blocked,moderation_version FROM users WHERE tgid=?').bind(guard.threadVersion.userId))-1:-1;
   const policyIndex=guard?.unblockedUser?(guard.unblockedUser===guard.threadVersion?.userId?bindingIndex:checks.push(this.env.DB.prepare('SELECT blocked FROM users WHERE tgid=?').bind(guard.unblockedUser))-1):-1;
@@ -116,6 +121,14 @@ export class BotCoordinator {
   const deferPause=!!(guard?.receipt||guard?.deliveryRetry||guard?.broadcast);
   const pauseIndex=!deferPause&&this.env.PAUSED!=='true'?checks.push(this.env.DB.prepare("SELECT key FROM settings WHERE key='paused' AND value='1'"))-1:-1;
   const checked=checks.length?await this.env.DB.batch(checks):[];
+  if(method==='deleteMessage') {
+   const target=deletionIndex<0?null:checked[deletionIndex].results[0] as unknown as MessageRow|undefined;
+   if(!target || !validPrivateRow(this.env,target) || !target.private_id || !Number.isSafeInteger(target.private_id) || target.private_id<=0 ||
+      (guard?.threadVersion && guard.threadVersion.userId!==target.user_id)) {
+    const outcome:Outcome={status:'failed',reason:'cancelled_by_state',code:409};
+    await this.state.storage.put(journalKey,{phase:'done',outcome});return Response.json(outcome);
+   }
+  }
   if(guard) {
    const hidden=hiddenIndex>=0&&checked[hiddenIndex].results.length>0;
    const binding=bindingIndex>=0?checked[bindingIndex].results[0] as {binding_version:number;thread_id:number;blocked:number;moderation_version:number}|undefined:undefined;

@@ -89,9 +89,9 @@ describe('new-topic durable initial card gate',()=>{
   await wake();await wake();await Promise.all(pending);
   const methods=requests.map(r=>r.method);
   expect(methods.slice(0,4)).toEqual(['getChat','createForumTopic','sendMessage','pinChatMessage']);
-  expect(methods.slice(4)).toEqual(kind==='album'?['sendMediaGroup','copyMessage']:['copyMessage','copyMessage']);
-  expect(requests.filter(r=>r.method==='sendMessage')).toHaveLength(1);
-  expect(requests.filter(r=>r.method==='copyMessage').map(r=>r.params.message_id)).toEqual(kind==='album'?[32]:[30,32]);
+  expect(methods.slice(4)).toEqual([kind==='album'?'sendMediaGroup':kind==='text'?'sendMessage':'copyMessage','sendMessage']);
+  expect(requests.slice(4).filter(r=>r.method==='sendMessage').map(r=>r.params.text)).toEqual(kind==='text'?[incoming(30).text,incoming(32).text]:[incoming(32).text]);
+  expect(requests.filter(r=>r.method==='copyMessage').map(r=>r.params.message_id)).toEqual(kind==='album'||kind==='text'?[]:[30]);
   expect((await all<{delivery:string}>(e,'SELECT delivery FROM messages ORDER BY id')).every(r=>r.delivery==='success')).toBe(true);
   expect(vi.mocked(fetch)).not.toHaveBeenCalled();
  });
@@ -109,13 +109,13 @@ describe('new-topic durable initial card gate',()=>{
   for(const id of [35,36])await accept(e,{update_id:id,message:incoming(id)});
   const pending:Promise<unknown>[]=[],wake=conversation(e,pending);
   await wake();
-  expect(requests.some(r=>r.method==='copyMessage')).toBe(false);
+  expect(requests.filter(r=>r.method==='sendMessage')).toHaveLength(1);
   expect(await all(e,"SELECT state FROM jobs WHERE user_key='20001' ORDER BY id")).toEqual([{state:'retry'},{state:'pending'}]);
   clock+=10000;
   await wake();await Promise.all(pending);
-  expect(requests.filter(r=>r.method==='sendMessage')).toHaveLength(1);
+  expect(requests.filter(r=>r.method==='sendMessage')).toHaveLength(3);
   expect(requests.filter(r=>r.method==='pinChatMessage')).toHaveLength(1);
-  expect(requests.filter(r=>r.method==='copyMessage').map(r=>r.params.message_id)).toEqual([35,36]);
+  expect(requests.filter(r=>r.method==='sendMessage').slice(1).map(r=>r.params.text)).toEqual([incoming(35).text,incoming(36).text]);
  });
 
  it('retries rendering a current ban state if an older card update finishes after unblocking',async()=>{

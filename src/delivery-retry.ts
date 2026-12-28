@@ -27,6 +27,7 @@ export async function latestDelivery(e:Env,row:MessageRow) {
     if (batch) {key=batch.batch_key;method='sendMediaGroup';members=JSON.parse(batch.members) as number[];}
   }
   if (method==='copyMessage' && await one(e,'SELECT op_key FROM operations WHERE op_key=?',`${e.RECOVERY_EPOCH}:${key}:without-reply`)) key += ':without-reply';
+  if(row.direction==='in' && !members && await one(e,"SELECT op_key FROM operations WHERE op_key=? AND method='sendMessage'",`${e.RECOVERY_EPOCH}:${key}`)) method='sendMessage';
   return {key,method,members,attempt:null};
 }
 

@@ -5,7 +5,11 @@ import {BotCoordinator} from '../src/bot';
 import {run} from '../src/db';
 
 const base=env as unknown as Env;
-const mutations=['editMessageText','editMessageCaption','editMessageMedia','editMessageReplyMarkup','deleteMessage','unpinChatMessage'];
+const mutations=['editMessageText','editMessageCaption','editMessageMedia','editMessageReplyMarkup','unpinChatMessage'];
+async function privateTarget(key:string) {
+ await run(base,"INSERT INTO messages(id,user_id,direction,source_chat,source_id,private_id,received_at,payload,tombstone,deletion_op) VALUES(1,'20001','in','20001',2,2,1,'{}',1,?)",`${base.RECOVERY_EPOCH}:${key}`);
+ return {deletionRow:1};
+}
 let clock:number,apiStarts:number[];
 function directBot(options:{afterChecks?:()=>void;beforePut?:(entries:Record<string,unknown>)=>void}={}) {
  const values=new Map<string,unknown>();
@@ -46,7 +50,7 @@ describe('non-sending Telegram mutation pacing',()=>{
   expect((await invoke('send-after-mutation','sendMessage')).status).toBe(200);
   expect(apiStarts).toEqual([100000,100040,100080]);
  });
- it('shares one conservative mutation lane across edits, deletion and unpinning',async()=>{
+ it('shares one conservative group mutation lane across edits and unpinning',async()=>{
   const {invoke}=directBot();
   for(const [index,method]of mutations.entries()) {
    if(index>0) {
@@ -69,8 +73,25 @@ describe('non-sending Telegram mutation pacing',()=>{
   expect((await invoke('private-edit','editMessageText',{chat_id:20001,message_id:2})).status).toBe(200);
   expect(values.get('rate:mutation:20001')).toBe(101150);
   clock+=50;
-  expect((await invoke('private-delete','deleteMessage',{chat_id:20001,message_id:2})).status).toBe(200);
+  const guard=await privateTarget('private-delete');
+  const result=await invoke('private-delete','deleteMessage',{chat_id:20001,message_id:2},guard);
+  expect(await result.json()).toMatchObject({status:'success',result:true});
   expect(apiStarts.at(-1)).toBe(101150);
+  expect(values.get('rate:mutation:20001')).toBe(102200);
+  expect(values.get('rate:20001')).toBeUndefined();
+  expect(values.get(`rate:${base.ADMIN_CHAT_ID}`)).toBe(103100);
+ });
+ it.each(['unclaimed','group','other user','other id','other operation','ambiguous','already deleted','unknown','wrong source'])('refuses a %s delete at the last outbound boundary',async mismatch=>{
+  const {values,invoke}=directBot();
+  const guard=await privateTarget(mismatch==='other operation'?'different':'delete');
+  if(mismatch==='ambiguous')await run(base,"INSERT INTO messages(user_id,direction,source_chat,source_id,private_id,received_at,payload) VALUES('20001','out',?,88,2,1,'{}')",base.ADMIN_CHAT_ID);
+  if(mismatch==='already deleted'||mismatch==='unknown')await run(base,'UPDATE messages SET deletion=? WHERE id=1',mismatch==='unknown'?'unknown':'deleted');
+  if(mismatch==='wrong source')await run(base,"UPDATE messages SET source_chat='20002' WHERE id=1");
+  const target={chat_id:mismatch==='group'?base.ADMIN_CHAT_ID:mismatch==='other user'?20002:20001,message_id:mismatch==='other id'?3:2};
+  const result=await invoke('delete','deleteMessage',target,mismatch==='unclaimed'?undefined:guard);
+  expect(await result.json()).toMatchObject({status:'failed',reason:'cancelled_by_state'});
+  expect(apiStarts).toEqual([]);
+  expect([...values.keys()].some(key=>key.startsWith('rate:'))).toBe(false);
  });
  it.each(['pinChatMessage','createForumTopic'])('retains %s in the group send lane',async method=>{
   const {values,invoke}=directBot();await invoke('service',method);clock+=50;

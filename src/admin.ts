@@ -2,8 +2,9 @@ import type {Env, Job, Params, TGMessage, TGUpdate, TGUser, UserRow} from './typ
 import {all, audit, enqueue, now, one, run, setSetting, setting, stmt, user, logOutboxStatements, wakeLogs, wakeWork, logEpochStatements} from './db';
 import {call, notify, RetryLater, type IssueGuard, type Outcome} from './operations';
 import {deleteSingle} from './messaging';
+import {deletionNotice} from './deletion';
 import {DEFAULT_FIXED_TEXT} from './settings';
-import {admittedBindingMatches,internalForward} from './security';
+import {internalForward} from './security';
 import {reserveDeliveryRetry} from './delivery-retry';
 import {rulesPanel,handleRuleCommand,handleRuleAction,handleRuleInput} from './block-rules';
 import {closeRuleSession} from './rule-workflow';
@@ -616,7 +617,7 @@ export async function handleAdmin(e: Env, job: Job, update: TGUpdate, waitUntil?
   }
   return false;
  }
- if (!command || update.edited_message || m.forward_origin) return true;
+ if (!command) return true;
  if (command[2]) {
   const botName = await setting(e,'bot_username','');
   if (!botName || command[2].toLowerCase()!==botName.toLowerCase()) return true;
@@ -624,11 +625,14 @@ export async function handleAdmin(e: Env, job: Job, update: TGUpdate, waitUntil?
  const name = command[1].toLowerCase();
  const args = (command[3] ?? '').trim();
  const thread = threadOf(m);
+ if (update.edited_message || m.forward_origin || (name==='sc' && args)) {
+  if(name==='sc')await deletionNotice(e,`job:${job.id}:sc:syntax`,thread,'未删除：请直接回复目标消息，新发一条 /sc，不带参数。编辑或转发命令不会执行删除。');
+  return true;
+ }
  if (name==='tj') {await register(e,job,m,args,waitUntil);return true;}
  if (name==='sc') {
   const u = thread ? await one<UserRow>(e,'SELECT * FROM users WHERE thread_id=?',thread) : null;
-  if (!u) {await notify(e,`job:${job.id}:sc:invalid`,thread,'请在当前有效用户话题中回复一条已知消息执行 /sc。');return true;}
-  if (!await admittedBindingMatches(e,job,m,u)) {await notify(e,`job:${job.id}:sc:stale`,thread,'绑定已变化，旧删除命令未执行。请在当前话题重新确认目标。');return true;}
+  if (!u) {await deletionNotice(e,`job:${job.id}:sc:invalid`,thread,'请在当前有效用户话题中回复一条已知消息执行 /sc。');return true;}
   await deleteSingle(e,job,m,u,waitUntil);
   return true;
  }

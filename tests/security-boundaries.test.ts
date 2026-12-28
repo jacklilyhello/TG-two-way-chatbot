@@ -77,7 +77,8 @@ describe('isolated management authorization and privacy boundaries',()=>{
  it('preserves ordinary private forwards and administrator forwards from real users',async()=>{
   await dispatch(5,incoming(5,'forwarded public content',{forward_origin:{type:'user',sender_user:{id:654321,is_bot:true},date:1}}));
   await dispatch(6,outgoing(6,'user content',{forward_origin:{type:'user',sender_user:{id:20002},date:1}}));
-  expect(requests.filter(r=>r.method==='copyMessage').map(r=>r.params.chat_id)).toEqual([e.ADMIN_CHAT_ID,'20001']);
+  expect(requests.filter(r=>r.method==='sendMessage').map(r=>[r.params.chat_id,r.params.text])).toEqual([[e.ADMIN_CHAT_ID,'forwarded public content']]);
+  expect(requests.filter(r=>r.method==='copyMessage').map(r=>r.params.chat_id)).toEqual(['20001']);
  });
  it('prevents General, log, service and unauthorized administrator-group messages from becoming business',async()=>{
   await run(e,"INSERT INTO settings(key,value) VALUES('log_thread_id','90')");
@@ -176,6 +177,7 @@ describe('queued binding and delete target isolation',()=>{
   await accept(e,callback(71,token));await accept(e,{update_id:72,message:incoming(72,'new arrival')});
   await execute(e,(await one<Job>(e,"SELECT * FROM jobs WHERE dedupe='u:70'"))!);
   expect(requests.filter(r=>r.method==='copyMessage')).toEqual([]);
+  expect(requests.some(r=>r.method==='sendMessage'&&r.params.text==='old backlog')).toBe(false);
   expect((await all<MessageRow>(e,'SELECT * FROM messages ORDER BY id')).map(r=>[r.source_id,r.tombstone])).toEqual([[70,1],[72,0]]);
  });
 });

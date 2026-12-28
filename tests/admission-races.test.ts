@@ -63,7 +63,7 @@ describe('goal regression: current policy at the final external request boundary
     await run(e,"UPDATE messages SET delivery='success',admin_id=900,thread_id=40 WHERE source_id=10");
     job=await admit({update_id:11,edited_message:incoming(10,{text:'synthetic edited business text',edit_date:2})});
    }
-   method=kind==='edit'?'editMessageText':'copyMessage';
+   method=kind==='edit'?'editMessageText':'sendMessage';
   }
   const interleaving=botWithInterleaving(method,()=>run(e,"UPDATE users SET blocked=1 WHERE tgid='20001'"));
   await execute(e,job);
@@ -95,7 +95,8 @@ describe('goal regression: current policy at the final external request boundary
   await execute(e,job);
   expect(interleaving.changed()).toBe(true);
   expect(apiMethods()).not.toContain('deleteMessage');
-  expect(apiMethods()).not.toContain('sendMessage');
+  expect(apiMethods()).toEqual(['sendMessage']);
+  expect(JSON.parse(String(vi.mocked(fetch).mock.calls[0][1]?.body))).toMatchObject({chat_id:e.ADMIN_CHAT_ID,message_thread_id:40,text:expect.stringContaining('绑定或目标状态已变化')});
   expect(await one(e,"SELECT phase,reason FROM operations WHERE method='deleteMessage'")).toEqual({phase:'failed',reason:'cancelled_by_state'});
   // Retain the safety lock without claiming an unissued API deletion failed.
   expect(await one(e,"SELECT tombstone,deletion FROM messages WHERE source_id=30")).toEqual({tombstone:1,deletion:'none'});
@@ -145,23 +146,23 @@ describe('goal regression: current policy at the final external request boundary
  });
  it('allows two private admissions made before first initialization to use the first binding without resetting contact time',async()=>{
   await run(e,"DELETE FROM users WHERE tgid='20001'");
-  const first=await admit({update_id:70,message:incoming(70)}),second=await admit({update_id:71,message:incoming(71)});
+  const first=await admit({update_id:70,message:incoming(70)}),second=await admit({update_id:71,message:incoming(71,{text:'second business text'})});
   const requests:{method:string;params:Record<string,unknown>}[]=[];
   e.BOT={idFromName:()=>e.INSTANCE_ID,get:()=>({fetch:async(_url:string,init:RequestInit)=>{
    const request=JSON.parse(String(init.body));requests.push(request);
-   const result=request.method==='getChat'?{id:20001,first_name:'Synthetic'}:request.method==='createForumTopic'?{message_thread_id:40}:request.method==='sendMessage'?{message_id:700}:request.method==='pinChatMessage'?true:{message_id:1000+Number(request.params.message_id)};
+   const result=request.method==='getChat'?{id:20001,first_name:'Synthetic'}:request.method==='createForumTopic'?{message_thread_id:40}:request.method==='sendMessage'?{message_id:700+requests.length}:request.method==='pinChatMessage'?true:{message_id:1000+Number(request.params.message_id)};
    return Response.json({status:'success',result});
   }})} as unknown as DurableObjectNamespace;
   await execute(e,first);await execute(e,second);
   expect(requests.filter(request=>request.method==='createForumTopic')).toHaveLength(1);
-  expect(requests.filter(request=>request.method==='copyMessage').map(request=>request.params.message_id)).toEqual([70,71]);
+  expect(requests.filter(r=>r.method==='sendMessage').slice(1).map(r=>r.params.text)).toEqual(['synthetic business text','second business text']);
   expect(await one(e,"SELECT first_contact,thread_id,binding_version FROM users WHERE tgid='20001'")).toEqual({first_contact:first.created_at,thread_id:40,binding_version:1});
  });
  it('does not treat an arbitrary version-one row without a matching initial binding history as initialization',async()=>{
   await run(e,"UPDATE users SET thread_id=NULL,binding_version=0 WHERE tgid='20001'");
   const job=await admit({update_id:80,message:incoming(80)});
   await run(e,"UPDATE users SET thread_id=41,binding_version=1 WHERE tgid='20001'");
-  botWithInterleaving('copyMessage',async()=>{});
+  botWithInterleaving('sendMessage',async()=>{});
   await execute(e,job);
   expect(apiMethods()).toEqual([]);
   expect(await one(e,'SELECT delivery FROM messages WHERE source_id=80')).toEqual({delivery:'suppressed'});
@@ -172,9 +173,9 @@ describe('goal regression: current policy at the final external request boundary
   await run(e,'UPDATE jobs SET payload=? WHERE id=?',job.payload,job.id);
   await run(e,"UPDATE users SET binding_version=? WHERE tgid='20001'",version);
   await run(e,"INSERT INTO thread_history(user_id,thread_id,version,created_at) VALUES('20001',40,?,?)",version,job.created_at+(version===1?-1:1));
-  botWithInterleaving('copyMessage',async()=>{});
+  botWithInterleaving('sendMessage',async()=>{});
   await execute(e,job);
-  expect(apiMethods()).toEqual(version===1?['copyMessage']:[]);
+  expect(apiMethods()).toEqual(version===1?['sendMessage']:[]);
   expect(await one(e,'SELECT delivery FROM messages WHERE source_id=90')).toEqual({delivery:version===1?'success':'suppressed'});
  });
  it.each(['blocked-snapshot','blocked-legacy','binding-snapshot'] as const)('keeps %s authorization when Cron creates a new route-repair job',async reason=>{
@@ -194,7 +195,7 @@ describe('goal regression: current policy at the final external request boundary
    await run(e,"UPDATE users SET binding_version=3 WHERE tgid='20001'");
    await run(e,"INSERT INTO thread_history(user_id,thread_id,version,created_at) VALUES('20001',41,2,1400),('20001',40,3,1500)");
   }
-  botWithInterleaving('copyMessage',async()=>{});
+  botWithInterleaving('sendMessage',async()=>{});
   await recover(e);
   const repaired=(await one<Job>(e,"SELECT * FROM jobs WHERE dedupe LIKE 'route:%'"))!;
   expect(repaired.created_at).toBe(2000);

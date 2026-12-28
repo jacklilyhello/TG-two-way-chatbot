@@ -172,6 +172,19 @@ describe('durable administrator receipts', () => {
     expect(await all(e,'SELECT status FROM receipt_events')).toEqual([{status:'unknown'},{status:'unknown'},{status:'unknown'}]);
   });
 
+  it('notifies the topic once if a confirmed deletion cannot display its marker',async()=>{
+    await message(1);
+    await run(e,"UPDATE messages SET tombstone=1,deletion='deleted' WHERE id=1");
+    await syncReceipt(e,1);
+    respond=r=>r.method==='sendMessage'?{status:'success',result:{message_id:501}}:{status:'failed',code:403,reason:'no reactions'};
+    for(let attempt=1;attempt<=3;attempt++)await handleReaction(e,await job('apply',attempt));
+    await handleReaction(e,await job('apply',3));
+    expect(requests.map(r=>r.method)).toEqual(['setMessageReaction','setMessageReaction','setMessageReaction','sendMessage']);
+    expect(requests[3].params).toMatchObject({chat_id:e.ADMIN_CHAT_ID,message_thread_id:77,text:expect.stringContaining('已确认删除')});
+    expect(await one(e,'SELECT deletion FROM messages WHERE id=1')).toEqual({deletion:'deleted'});
+    expect(await one(e,'SELECT phase FROM receipts WHERE admin_id=101')).toEqual({phase:'attention'});
+  });
+
   it('retries only a failed cleanup and does not restart an expired success on duplicate delivery jobs', async () => {
     await message(1);
     await syncReceipt(e,1);

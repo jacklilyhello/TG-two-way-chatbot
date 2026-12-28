@@ -214,7 +214,7 @@ describe('persistent messaging and deletion invariants', () => {
     await run(e, "UPDATE messages SET tombstone=1,deletion='deleted' WHERE id=?", row.id);
     const deletedEdit = privateMessage(108, {text: 'must not revive', edit_date: 120});
     await handleMessage(e, job(31, deletedEdit, true), deletedEdit, true);
-    expect(requests.filter(r => r.method.startsWith('edit')).map(r => r.params.text)).toEqual(['latest']);
+    expect(requests.filter(r => r.method.startsWith('edit')).map(r => r.params.text)).toEqual(['message\n\n编辑为：latest']);
     expect(requests.some(r => r.method === 'copyMessage')).toBe(false);
   });
 
@@ -328,7 +328,7 @@ describe('persistent messaging and deletion invariants', () => {
     const incoming=privateMessage(156,{message_thread_id:77,is_topic_message:true,reply_to_message:privateMessage(77,{text:undefined,forum_topic_created:{name:'Synthetic topic',icon_color:0}})});
     await record(incoming);
     await handleMessage(e,job(47,incoming),incoming,false);
-    expect(requests.find(r=>r.method==='copyMessage')?.params.reply_parameters).toBeUndefined();
+    expect(requests.find(r=>r.method==='sendMessage')?.params.reply_parameters).toBeUndefined();
     expect(await all(e,"SELECT id FROM audit_logs WHERE event='reply_fallback'")).toHaveLength(1);
   });
 
@@ -353,12 +353,12 @@ describe('persistent messaging and deletion invariants', () => {
     const answer = privateMessage(148, {reply_to_message: privateMessage(outgoingRow.private_id!)});
     await record(answer);
     await handleMessage(e, job(42, answer), answer, false);
-    expect(requests.filter(r => r.method === 'copyMessage')[1].params.reply_parameters).toEqual({message_id: 147, allow_sending_without_reply: true});
+    expect(requests.filter(r => r.method === 'sendMessage')[0].params.reply_parameters).toEqual({message_id: 147, allow_sending_without_reply: true});
     await run(e, "INSERT INTO messages(user_id,direction,source_chat,source_id,private_id,admin_id,thread_id,business,received_at,delivery,payload) VALUES('777','in','777',1,999,1000,88,1,0,'success','{}')");
     const foreignQuote = privateMessage(149, {reply_to_message: privateMessage(999)});
     await record(foreignQuote);
     await handleMessage(e, job(43, foreignQuote), foreignQuote, false);
-    expect(requests.filter(r => r.method === 'copyMessage')[2].params.reply_parameters).toBeUndefined();
+    expect(requests.filter(r => r.method === 'sendMessage')[1].params.reply_parameters).toBeUndefined();
   });
 
   it('does not create a topic or answer private service updates and failures', async () => {
@@ -369,9 +369,9 @@ describe('persistent messaging and deletion invariants', () => {
     expect(await one(e, 'SELECT delivery,business FROM messages WHERE source_id=150')).toEqual({delivery: 'ignored', business: 0});
     const m = privateMessage(151);
     await record(m);
-    handler = () => ({status: 'failed', reason: 'copy rejected', code: 400});
+    handler = () => ({status: 'failed', reason: 'snapshot rejected', code: 400});
     await handleMessage(e, job(45, m), m, false);
-    expect(requests.filter(r => r.method === 'copyMessage')).toHaveLength(1);
+    expect(requests.filter(r => r.method === 'sendMessage')).toHaveLength(1);
     expect(requests.filter(r => r.params.chat_id === '42')).toHaveLength(0);
   });
 
