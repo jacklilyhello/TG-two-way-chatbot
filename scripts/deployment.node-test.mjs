@@ -397,6 +397,57 @@ test('a full inventory page without metadata still reads subsequent Workers befo
   assert.deepEqual(fixture.mutations(), []);
 });
 
+function unpagedWorkers(size, change = data => data) {
+  const workers = Array.from({ length: size - 1 }, (_, i) => ({ name: `unrelated-${i}`, settings: { bindings: [] } }));
+  const fixture = deploymentFixture(withIds(a), { existing: true, workers });
+  const original = fixture.dependencies.cf;
+  fixture.dependencies.cf = async (path, request) => {
+    const data = await original(path, request);
+    const url = new URL(`https://synthetic.invalid${path}`);
+    if (!url.pathname.endsWith('/workers/scripts')) return data;
+    const page = Number(url.searchParams.get('page'));
+    if (page === 2) data.result.reverse();
+    return change(data, page, Number(url.searchParams.get('per_page')));
+  };
+  return fixture;
+}
+
+test('an unpaginated scripts endpoint is verified and every Worker is inspected once', async () => {
+  for (const size of [100, 101]) {
+    const fixture = unpagedWorkers(size);
+    await fixture.run();
+    const reads = fixture.events.filter(event => event.path?.endsWith('/settings'));
+    assert.equal(reads.length, size);
+    assert.equal(new Set(reads.map(event => event.path)).size, size);
+    assert.equal(fixture.events.filter(event => event.path?.includes('/workers/scripts?')).length, 3);
+    assert(fixture.events.some(event => event.path?.endsWith('?page=1&per_page=1')));
+  }
+});
+
+test('a shared resource in the last unpaginated Worker still blocks writes', async () => {
+  const fixture = unpagedWorkers(101);
+  const original = fixture.dependencies.cf;
+  fixture.dependencies.cf = async (path, request) => path.endsWith('/unrelated-99/settings')
+    ? { result: { bindings: [{ type: 'd1', id: resourceIds.d1_id }] } } : original(path, request);
+  await assert.rejects(fixture.run(), /shares this D1/);
+  assert.deepEqual(fixture.mutations(), []);
+});
+
+test('inconsistent or malformed Worker lists fail before any write', async () => {
+  for (const change of [
+    (data, page) => page === 2 ? { result: data.result.slice(1) } : data,
+    (data, page) => page === 2 ? { ...data, result_info: { total_pages: 2 } } : data,
+    (data, page, limit) => limit === 1 ? { result: data.result.slice(0, 1) } : data,
+    (data, page, limit) => limit === 1 ? { result: [...data.result.slice(1), { id: 'new' }] } : data,
+    data => ({ result: [...data.result, data.result[0]] }),
+    data => ({ result: [...data.result, {}] }),
+  ]) {
+    const fixture = unpagedWorkers(101, change);
+    await assert.rejects(fixture.run(), /Worker inventory/);
+    assert.deepEqual(fixture.mutations(), []);
+  }
+});
+
 test('pagination metadata takes precedence over a short inventory page', async () => {
   const fixture = deploymentFixture(support, { workers: [{ name: ad.worker_name, settings: workerSettings({ ...ad, admin_chat_id: support.admin_chat_id }) }] });
   const original = fixture.dependencies.cf;

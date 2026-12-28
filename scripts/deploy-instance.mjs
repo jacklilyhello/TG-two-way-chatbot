@@ -47,9 +47,31 @@ export async function runInstance(env = process.env, dependencies = {}) {
 
   async function list(path) {
     const records = [];
+    const scriptIds = path === `${account}/workers/scripts` ? new Set() : null;
+    let firstUnpaged = false;
     for (let page = 1; page <= 100; page++) {
       const data = await cf(`${path}${path.includes('?') ? '&' : '?'}page=${page}&per_page=100`);
       if (!Array.isArray(data.result)) throw new Error('Cloudflare list response has unexpected shape');
+      if (scriptIds) {
+        const ids = new Set(data.result.map(script => script?.id));
+        if (ids.size !== data.result.length || [...ids].some(id => typeof id !== 'string' || !id.trim())) {
+          throw new Error('Worker inventory contains invalid or duplicate identities');
+        }
+        if (page === 1) firstUnpaged = data.result_info == null;
+        if ([...ids].some(id => scriptIds.has(id))) {
+          // The legacy scripts endpoint lists all scripts and may ignore both
+          // page and per_page. Never drop a distinct second page or accept a
+          // partial overlap. Confirm the entire set with a different page size.
+          const sameSet = values => values.size === scriptIds.size && [...values].every(id => scriptIds.has(id));
+          if (page === 2 && firstUnpaged && data.result_info == null && sameSet(ids)) {
+            const probe = await cf(`${path}?page=1&per_page=1`);
+            if (probe.result_info == null && Array.isArray(probe.result) && probe.result.length === scriptIds.size &&
+                sameSet(new Set(probe.result.map(script => script?.id)))) return records;
+          }
+          throw new Error('Worker inventory pagination is inconsistent');
+        }
+        for (const id of ids) scriptIds.add(id);
+      }
       records.push(...data.result);
       const totalPages = data.result_info?.total_pages;
       if (Number.isSafeInteger(totalPages) && totalPages >= page) {
