@@ -111,8 +111,10 @@ export class BotCoordinator {
   const checks:D1PreparedStatement[]=[];
   const deletionIndex=guard?.deletionRow!==undefined?checks.push(this.env.DB.prepare(`SELECT id,user_id,source_chat,source_id,direction,private_id,admin_id FROM messages m
     WHERE id=? AND user_id=? AND private_id=? AND deletion_op=? AND tombstone=1 AND deletion NOT IN ('deleted','unknown')
+    AND (? IS NULL OR (admin_id=? AND thread_id=? AND business=1 AND direction IN ('in','out')
+      AND NOT EXISTS(SELECT 1 FROM messages other WHERE other.admin_id=m.admin_id AND other.id!=m.id)))
     AND NOT EXISTS(SELECT 1 FROM messages other WHERE other.user_id=m.user_id AND other.private_id=m.private_id AND other.id!=m.id)`)
-    .bind(guard.deletionRow,chat,params.message_id,key))-1:-1;
+    .bind(guard.deletionRow,chat,params.message_id,key,guard.deletionAdminId??null,guard.deletionAdminId??null,guard.threadVersion?.threadId??null))-1:-1;
   const hiddenIndex=guard?.messageIds?.length?checks.push(this.env.DB.prepare(`SELECT id FROM messages WHERE id IN (${guard.messageIds.map(()=>'?').join(',')}) AND tombstone=1 LIMIT 1`).bind(...guard.messageIds))-1:-1;
   const bindingIndex=guard?.threadVersion?checks.push(this.env.DB.prepare('SELECT binding_version,thread_id,blocked,moderation_version FROM users WHERE tgid=?').bind(guard.threadVersion.userId))-1:-1;
   const policyIndex=guard?.unblockedUser?(guard.unblockedUser===guard.threadVersion?.userId?bindingIndex:checks.push(this.env.DB.prepare('SELECT blocked FROM users WHERE tgid=?').bind(guard.unblockedUser))-1):-1;
@@ -124,7 +126,7 @@ export class BotCoordinator {
   if(method==='deleteMessage') {
    const target=deletionIndex<0?null:checked[deletionIndex].results[0] as unknown as MessageRow|undefined;
    if(!target || !validPrivateRow(this.env,target) || !target.private_id || !Number.isSafeInteger(target.private_id) || target.private_id<=0 ||
-      (guard?.threadVersion && guard.threadVersion.userId!==target.user_id)) {
+      (guard?.threadVersion && (guard.threadVersion.userId!==target.user_id || !guard.deletionAdminId))) {
     const outcome:Outcome={status:'failed',reason:'cancelled_by_state',code:409};
     await this.state.storage.put(journalKey,{phase:'done',outcome});return Response.json(outcome);
    }

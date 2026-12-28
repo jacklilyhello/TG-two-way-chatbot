@@ -81,6 +81,17 @@ describe('non-sending Telegram mutation pacing',()=>{
   expect(values.get('rate:20001')).toBeUndefined();
   expect(values.get(`rate:${base.ADMIN_CHAT_ID}`)).toBe(103100);
  });
+ it.each(['unchanged','changed admin id','changed topic','duplicate admin id','missing admin id'])('rechecks the reply mapping before deletion (%s)',async scenario=>{
+  const {invoke}=directBot();
+  const key='reply-delete';
+  const guard={...await privateTarget(key),deletionAdminId:scenario==='missing admin id'?undefined:501,threadVersion:{userId:'20001',threadId:40,version:1}};
+  await run(base,"INSERT INTO users(tgid,first_contact,thread_id,binding_version) VALUES('20001',1,40,1)");
+  await run(base,'UPDATE messages SET admin_id=?,thread_id=? WHERE id=1',scenario==='changed admin id'?502:501,scenario==='changed topic'?41:40);
+  if(scenario==='duplicate admin id')await run(base,"INSERT INTO messages(user_id,direction,source_chat,source_id,admin_id,private_id,thread_id,received_at,payload) VALUES('20002','in','20002',3,501,3,42,1,'{}')");
+  const response=await invoke(key,'deleteMessage',{chat_id:20001,message_id:2},guard);
+  expect(await response.json()).toMatchObject(scenario==='unchanged'?{status:'success'}:{status:'failed',reason:'cancelled_by_state'});
+  expect(apiStarts).toHaveLength(scenario==='unchanged'?1:0);
+ });
  it.each(['unclaimed','group','other user','other id','other operation','ambiguous','already deleted','unknown','wrong source'])('refuses a %s delete at the last outbound boundary',async mismatch=>{
   const {values,invoke}=directBot();
   const guard=await privateTarget(mismatch==='other operation'?'different':'delete');

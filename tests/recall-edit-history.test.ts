@@ -298,6 +298,32 @@ describe('private-only recall and actionable administrator feedback',()=>{
     expect(calls('sendMessage').every(r=>r.params.chat_id===e.ADMIN_CHAT_ID)).toBe(true);
   });
 
+  it.each([false,true])('checks the inbound admin album copy before claiming a private original (swapped=%s)',async swapped=>{
+    const first=await admit(1,incoming(11,undefined,{media_group_id:'photos',photo:[{file_id:'left'}]}));
+    await admit(2,incoming(12,undefined,{media_group_id:'photos',photo:[{file_id:'right'}]}));
+    await run(e,'UPDATE media_groups SET due_at=0');
+    await execute(e,first);
+    expect([(await row(11)).admin_id,(await row(12)).admin_id]).toEqual([801,802]);
+    if(swapped)await run(e,'UPDATE messages SET admin_id=1603-admin_id');
+    await recall(3,802);
+    expect(calls('deleteMessage').map(r=>r.params)).toEqual(swapped?[]:[{chat_id:'20001',message_id:12}]);
+    expect(await row(11)).toMatchObject({tombstone:0,deletion:'none'});
+    if(swapped) {
+      expect(await row(12)).toMatchObject({tombstone:0,deletion:'none'});
+      expect(calls('sendMessage').at(-1)?.params.text).toContain('副本映射冲突');
+    } else expect(calls('deleteMessage')[0].guard).toMatchObject({deletionAdminId:802,threadVersion:{threadId:40}});
+  });
+
+  it.each(['chat','thread'])('rejects an inbound send result from another %s before claiming the original',async mismatch=>{
+    override=r=>r.method==='sendMessage'?{status:'success',result:{message_id:801,
+      chat:{id:mismatch==='chat'?-1001112223334:Number(e.ADMIN_CHAT_ID)},message_thread_id:mismatch==='thread'?41:40}}:undefined;
+    await dispatch(1,incoming(11,'first'));
+    await recall(2,801);
+    expect(calls('deleteMessage')).toHaveLength(0);
+    expect(await row(11)).toMatchObject({tombstone:0,deletion:'none'});
+    expect(calls('sendMessage').at(-1)?.params.text).toContain('副本映射冲突');
+  });
+
   it('rejects duplicate Telegram album IDs without guessing a mapping or deleting any member',async()=>{
     const first=await admit(1,outgoing(20,undefined,{media_group_id:'group',photo:[{file_id:'one'}]}));
     await admit(2,outgoing(21,undefined,{media_group_id:'group',photo:[{file_id:'two'}]}));
