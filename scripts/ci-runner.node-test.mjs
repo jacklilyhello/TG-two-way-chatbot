@@ -39,3 +39,12 @@ test('build verification cannot deploy or consume instance credentials',()=>{
   assert.match(ci,/npm run build\s+test -s dist\/index.js\s+node --input-type=module --check < dist\/index.js/);
   assert.match(ci,/path: dist\/index.js\s+if-no-files-found: error/);
 });
+
+test('the workerd compatibility loader is verified, job-local and non-privileged',async()=>{
+  const script=await readFile(new URL('./ci-workerd.sh',import.meta.url),'utf8');
+  assert.match(ci,/if: runner.environment == 'self-hosted'\s+shell: bash\s+run: bash scripts\/ci-workerd.sh/);
+  assert.match(script,/mktemp -d "\$RUNNER_TEMP\//);
+  assert.match(script,/[0-9a-f]{64}  libc6.deb' \| sha256sum --check\s+dpkg-deb -x libc6.deb \./);
+  assert.match(script,/MINIFLARE_WORKERD_PATH=/);
+  assert.doesNotMatch(script,/LD_LIBRARY_PATH=|LD_PRELOAD=|\bsudo\b|\bdocker\b|\bapt(-get)?\b|dpkg -i/);
+});
