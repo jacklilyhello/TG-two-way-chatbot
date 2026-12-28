@@ -1,5 +1,11 @@
 # 测试与真实 Telegram 验收
 
+## Actions 持续集成
+
+仓库所有者在本仓库向 `main`、`codex/**` 推送，或由其提交同仓 `codex/**` 到 `main` 的 PR 时，CI 使用 `self-hosted, linux, x64, tg-two-way-chatbot` 专属标签。其他 PR 使用 GitHub 托管环境。保持仓库对所有外部贡献者的工作流审批要求，审批前核对工作流及所执行的脚本，避免外部修改绕过标签限制。实例运维和演练仍在独立的手动工作流中执行。
+
+专属 Runner 使用非特权账号，无需 sudo 或 Docker。旧版 Linux 上，CI 仅为 Miniflare 子进程在任务临时目录解包校验过的 glibc，更新 Debian 包时需同时核对官方索引及 SHA-256。Worker 测试需要可写的 `/dev/shm`，临时 SQLite 文件随测试步骤清理。受信任务保留通过语法检查的 `dist/index.js` 七天，使用 `sha256sum` 与构建日志对照。产物仅用于核查，发布仍需单实例工作流验证通过 CI 的 main 提交。
+
 ## 本地验证
 
 ```sh

@@ -10,22 +10,84 @@ concurrency:
   cancel-in-progress: true
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    # Never select labels from a branch name, input, or PR-controlled field.
+    # Forks stay on GitHub-hosted VMs even after approval. Repository settings
+    # must also require approval of every external contributor's workflow.
+    runs-on: >-
+      ${{ fromJSON(
+        github.repository == 'jacklilyhello/TG-two-way-chatbot' &&
+        github.actor == github.repository_owner && github.triggering_actor == github.repository_owner &&
+        ((github.event_name == 'push' &&
+          (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/codex/'))) ||
+         (github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.user.login == github.repository_owner &&
+          github.base_ref == 'main' && startsWith(github.head_ref, 'codex/'))) &&
+        '["self-hosted","linux","x64","tg-two-way-chatbot"]' || '["ubuntu-latest"]'
+      ) }}
     timeout-minutes: 15
+    env:
+      WRANGLER_SEND_METRICS: 'false'
     steps:
+      - name: Check dedicated runner isolation
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_OS" = Linux
+          test "$RUNNER_ARCH" = X64
+          test "$(id -u)" -ne 0
+          if id -Gn | grep -Eq '(^| )(sudo|wheel|docker)( |$)' || test -w /var/run/docker.sock; then
+            echo "::error::CI requires an unprivileged service account"
+            exit 1
+          fi
+          echo "Dedicated Linux X64 runner, non-root, no privileged group or writable Docker socket"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
-          cache: npm
-      - run: npm ci
-      - run: npm run check
+      - name: Verify Node and install locked dependencies
+        run: |
+          node --version
+          npm --version
+          npm ci
+          npm ls --depth=0
+      - name: Verify workerd and isolate its Linux runtime if necessary
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: bash scripts/ci-workerd.sh
+      - run: npm run typecheck
       - run: node --test scripts/*.node-test.mjs
       - run: npx tsc -p scripts/reliability-drill/tsconfig.json
-      - run: npx vitest run --config scripts/reliability-drill/vitest.config.ts
+      - name: Exercise isolated Worker and D1 suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Miniflare uses real SQLite files. Keep their temporary journal
+          # traffic inside a private tmpfs directory for this step only.
+          test_tmp=$(mktemp -d /dev/shm/chatbot-vitest.XXXXXXXX)
+          trap 'rm -rf -- "$test_tmp"' EXIT
+          export TMPDIR="$test_tmp"
+          timeout -k 10 50 node scripts/ci-worker-smoke.mjs
+          npm test
+          npx vitest run --config scripts/reliability-drill/vitest.config.ts
       - run: node scripts/check-instances.mjs
-      - run: npm run build
+      - name: Build and validate the dry-run Worker
+        run: |
+          npm run build
+          test -s dist/index.js
+          node --input-type=module --check < dist/index.js
+          wc -c dist/index.js
+          sha256sum dist/index.js
       - run: npm audit --audit-level=high
       - run: git diff --exit-code
+      - name: Retain only the verified Worker bundle
+        if: runner.environment == 'self-hosted'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: worker-${{ github.sha }}
+          path: dist/index.js
+          if-no-files-found: error
+          retention-days: 7
