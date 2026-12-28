@@ -133,6 +133,44 @@ describe('edits keep the private original and the administrator copy linked',()=
     expect(requests.every(r=>r.params.chat_id===e.ADMIN_CHAT_ID)).toBe(true);
   });
 
+  it('keeps oversized client captions in protected replies, retires each reply in place and recalls the actual media',async()=>{
+    const photo=(caption:string)=>incoming(11,undefined,{photo:[{file_id:'photo'}],caption});
+    const first='甲'.repeat(1200),second='🧩'.repeat(1350);
+    const original=await dispatch(1,photo(first));
+    await execute(e,original);
+    expect((await row(11)).long_caption_id).toBe(802);
+    expect(calls('copyMessage')[0].params.caption).toContain('1024');
+    const job=await dispatch(2,{...photo(second),edit_date:102},true);
+    await execute(e,job);
+    await dispatch(3,{...photo(second),edit_date:103},true);
+    expect((await row(11)).long_caption_id).toBe(803);
+    await dispatch(4,{...photo('short'),edit_date:104},true);
+    expect(calls('sendMessage').map(r=>r.params.text)).toEqual([first,second]);
+    expect(calls('sendMessage').every(r=>r.params.protect_content&&r.params.chat_id===e.ADMIN_CHAT_ID)).toBe(true);
+    expect(calls('editMessageText').map(r=>[r.params.message_id,r.params.entities])).toEqual([
+      [802,[{type:'strikethrough',offset:0,length:first.length}]],
+      [803,[{type:'strikethrough',offset:0,length:second.length}]]
+    ]);
+    expect(calls('editMessageCaption').at(-1)?.params).toMatchObject({message_id:801,caption:'编辑为：short'});
+    expect((await row(11)).long_caption_id).toBeNull();
+    expect(await history()).toHaveLength(2);
+    await recall(5,803);
+    expect(calls('deleteMessage')).toHaveLength(0);
+    await recall(6,801);
+    expect(calls('deleteMessage').map(r=>r.params)).toEqual([{chat_id:'20001',message_id:11}]);
+  });
+
+  it('does not repeat an unknown archival reply or reissue an uncertain edit after a second execution',async()=>{
+    await dispatch(1,incoming(11,'a'.repeat(4096)));
+    override=r=>r.method==='editMessageText'||r.key.endsWith(':history')?{status:'unknown',reason:'interruption'}:undefined;
+    const job=await dispatch(2,incoming(11,'latest',{edit_date:102}),true);
+    await execute(e,job);
+    expect(calls('editMessageText')).toHaveLength(1);
+    expect(requests.filter(r=>r.key.endsWith(':history'))).toHaveLength(1);
+    expect((await history())[0]).toMatchObject({archive_status:'unknown'});
+    expect(requests.every(r=>r.params.chat_id===e.ADMIN_CHAT_ID)).toBe(true);
+  });
+
   it('commits a revision once after a crash between Telegram success and the D1 batch',async()=>{
     await dispatch(1,incoming(11,'before'));
     const job=await admit(2,incoming(11,'after',{edit_date:102}),true);
@@ -245,6 +283,19 @@ describe('private-only recall and actionable administrator feedback',()=>{
     expect(calls('deleteMessage')).toEqual([]);
     expect((await row(11)).deletion).toBe(phase==='success'?'deleted':'unknown');
     expect(await one(e,'SELECT phase FROM operations WHERE op_key=?',op)).toEqual({phase});
+  });
+
+  it.each([false,true])('checks the private album member against its frozen batch response (swapped=%s)',async swapped=>{
+    const first=await admit(1,outgoing(20,undefined,{media_group_id:'group',photo:[{file_id:'one'}]}));
+    await admit(2,outgoing(21,undefined,{media_group_id:'group',photo:[{file_id:'two'}]}));
+    await run(e,'UPDATE media_groups SET due_at=0');
+    await execute(e,first);
+    if(swapped)await run(e,'UPDATE messages SET private_id=1603-private_id');
+    await recall(3,21);
+    expect(calls('deleteMessage').map(r=>r.params)).toEqual(swapped?[]:[{chat_id:'20001',message_id:802}]);
+    expect((await row(20)).deletion).toBe('none');
+    expect((await row(21)).deletion).toBe(swapped?'conflict':'deleted');
+    expect(calls('sendMessage').every(r=>r.params.chat_id===e.ADMIN_CHAT_ID)).toBe(true);
   });
 
   it('rejects duplicate Telegram album IDs without guessing a mapping or deleting any member',async()=>{

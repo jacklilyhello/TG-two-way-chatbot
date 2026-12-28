@@ -1,6 +1,8 @@
 -- Keep the active deletion operation across a crash between the Telegram
 -- response and the message update. Existing mappings remain unchanged.
 ALTER TABLE messages ADD COLUMN deletion_op TEXT;
+-- Only set for a protected administrator reply holding an oversized caption.
+ALTER TABLE messages ADD COLUMN long_caption_id INTEGER;
 CREATE INDEX messages_private ON messages(user_id,private_id) WHERE private_id IS NOT NULL;
 
 -- Each accepted change retires one previous version. Media and nested replies

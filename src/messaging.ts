@@ -5,9 +5,9 @@ import {ensureThread, ensureUser, scheduleCard, ensureInitialCardReady} from './
 import {matchBlockRules} from './block-rules';
 import {setBlocked} from './moderation';
 import {DEFAULT_FIXED_TEXT} from './settings';
-import {deletionNotice,deletionReasons,deletionResult,validPrivateRow,type DeletionResult} from './deletion';
+import {deletionNotice,deletionReasons,deletionResult,privateMappingError,validPrivateRow,type DeletionResult} from './deletion';
 import {syncReceipt} from './receipts';
-import {commitEdit,planHistory,sameMedia} from './edit-history';
+import {commitEdit,longCaption,longCaptionHint,planHistory,sameMedia} from './edit-history';
 import {internalForward, admittedBindingMatches, albumMemberBindingMatches,privateAdmissionMatches} from './security';
 import {bindRetryNotice, deliveryRetryButton, latestDelivery, type DeliveryAttempt} from './delivery-retry';
 export {handleReaction} from './receipts';
@@ -36,10 +36,11 @@ async function sealModerationDecision(e:Env,job:Job,members?:number[]) {
   :"UPDATE jobs SET payload=json_set(payload,'$.moderationChecked',json('true')) WHERE id=?",...(members?[JSON.stringify(members),job.id]:[job.id]));
 }
 
-function media(m: TGMessage): Params | null {
+function media(m: TGMessage, toAdmin=false): Params | null {
   const file = m.photo?.at(-1)?.file_id;
   const entry = file ? ['photo', file] : m.video ? ['video', m.video.file_id] : m.audio ? ['audio', m.audio.file_id] : m.animation ? ['animation', m.animation.file_id] : m.document ? ['document', m.document.file_id] : null;
   if (!entry) return null;
+  if(toAdmin&&longCaption(m))return {type:entry[0],media:entry[1],caption:longCaptionHint};
   return {type: entry[0], media: entry[1], ...(m.caption !== undefined ? {caption: m.caption} : {}), ...(m.caption_entities ? {caption_entities: m.caption_entities} : {})};
 }
 
@@ -164,8 +165,8 @@ async function copyOne(e: Env, row: MessageRow, m: TGMessage, u: UserRow, retry?
     ? {chat_id:chatId,text:m.text,entities:m.entities,link_preview_options:{is_disabled:true}}
     : {chat_id: chatId, from_chat_id: row.source_chat, message_id: row.source_id};
   if(row.direction==='in' && !m.text && (media(m)||m.voice)) {
-    params.caption=m.caption??'';
-    params.caption_entities=m.caption_entities;
+    if(longCaption(m))params.caption=longCaptionHint;
+    else {params.caption=m.caption??'';params.caption_entities=m.caption_entities;}
   }
   if (row.direction === 'in') params.message_thread_id = targetThread;
   Object.assign(params, await replyParameters(e, {...row, thread_id: targetThread}, m,waitUntil));
@@ -270,7 +271,7 @@ async function album(e: Env, job: Job, row: MessageRow, m: TGMessage, u: UserRow
     }
     await sealModerationDecision(e,job,members.map(member=>member.id));
   }
-  const mediaItems = members.map(r => media(JSON.parse(r.payload) as TGMessage));
+  const mediaItems = members.map(r => media(JSON.parse(r.payload) as TGMessage,row.direction==='in'));
   const types = mediaItems.map(x => x?.type);
   const compatible = mediaItems.every(x => x !== null) && (types.every(t => t === 'photo' || t === 'video') || types.every(t => t === 'audio') || types.every(t => t === 'document'));
   if (members.length < 2 || !compatible) {
@@ -298,6 +299,32 @@ async function album(e: Env, job: Job, row: MessageRow, m: TGMessage, u: UserRow
     }
   }
   await albumStatus(e, row, false, `album:${key}`, waitUntil);
+}
+
+async function sendLongCaption(e:Env,row:MessageRow,key:string,m:TGMessage,guard:IssueGuard) {
+  const content=longCaption(m);
+  if(!content||!row.thread_id||!row.admin_id||row.direction!=='in')return null;
+  const params:Params={chat_id:e.ADMIN_CHAT_ID,message_thread_id:row.thread_id,
+    reply_parameters:{message_id:row.admin_id},protect_content:true,link_preview_options:{is_disabled:true},...content};
+  let outcome=await call(e,key,'sendMessage',params,guard);
+  if(outcome.status==='failed'&&outcome.code===400&&/entit|custom emoji/i.test(outcome.reason)) {
+    delete params.entities;
+    outcome=await call(e,key+':plain','sendMessage',params,guard);
+  }
+  if(outcome.status==='failed'&&outcome.reason==='cancelled_by_state')return null;
+  const id=outcome.status==='success'?knownMessageId(outcome.result):null;
+  if(!id)await notify(e,key+':notice',row.thread_id,outcome.status==='failed'?'超长说明未能展示，请检查话题权限。':'超长说明展示结果未知，不会重复发送。');
+  return id;
+}
+
+async function initialLongCaption(e:Env,id:number,m:TGMessage,u:UserRow) {
+  if(!longCaption(m))return;
+  const row=await one<MessageRow>(e,`SELECT * FROM messages WHERE id=? AND direction='in' AND user_id=? AND thread_id=? AND version=0
+    AND delivery='success' AND tombstone=0 AND deletion='none' AND long_caption_id IS NULL`,id,u.tgid,u.thread_id);
+  if(!row||!row.thread_id)return;
+  const longId=await sendLongCaption(e,row,`send:${id}:long-caption`,m,{messageIds:[id],unblockedUser:u.tgid,
+    threadVersion:{userId:u.tgid,version:u.binding_version,threadId:row.thread_id}});
+  if(longId)await run(e,'UPDATE messages SET long_caption_id=? WHERE id=? AND version=0 AND tombstone=0',longId,id);
 }
 
 async function edit(e: Env, job: Job, row: MessageRow | null, m: TGMessage, u: UserRow,waitUntil?:WaitUntil) {
@@ -356,11 +383,11 @@ async function edit(e: Env, job: Job, row: MessageRow | null, m: TGMessage, u: U
   if(outcome.status==='failed'&&outcome.reason==='cancelled_by_state')return;
   let archiveStatus:string|undefined;
   if(plan?.archive) {
-    const archived=await call(e,key+':history','sendMessage',{
-      chat_id:e.ADMIN_CHAT_ID,message_thread_id:row.thread_id,
-      reply_parameters:{message_id:row.admin_id},protect_content:true,
-      link_preview_options:{is_disabled:true},...plan.archive
-    },guard);
+    const history={chat_id:e.ADMIN_CHAT_ID,link_preview_options:{is_disabled:true},...plan.archive};
+    const archived=row.long_caption_id&&longCaption(previous)
+      ?await call(e,key+':history','editMessageText',{...history,message_id:row.long_caption_id},guard)
+      :await call(e,key+':history','sendMessage',{...history,message_thread_id:row.thread_id,
+        reply_parameters:{message_id:row.admin_id},protect_content:true},guard);
     if(archived.status==='failed'&&archived.reason==='cancelled_by_state')return;
     archiveStatus=archived.status;
     if(archiveStatus!=='success') {
@@ -372,7 +399,8 @@ async function edit(e: Env, job: Job, row: MessageRow | null, m: TGMessage, u: U
     await notify(e,key+':notice',row.thread_id,outcome.status==='unknown'?'编辑同步结果未知，不会重发原消息。':'编辑未同步，请检查目标消息、格式或机器人权限。');
     await audit(e,`edit_${outcome.status}`,{message:row.id,code:outcome.code},waitUntil);
   }
-  await commitEdit(e,row,m,updateId,plan,archiveStatus);
+  const overflowId=plan?.overflow?await sendLongCaption(e,row,key+':long-caption',m,guard):null;
+  await commitEdit(e,row,m,updateId,plan,archiveStatus,overflowId);
 }
 
 async function fixedReply(e: Env, row: MessageRow, m: TGMessage, command: string,waitUntil?:WaitUntil) {
@@ -467,12 +495,15 @@ export async function handleMessage(e: Env, job: Job, m: TGMessage, edited: bool
   if (m.media_group_id) {
     row = await one<MessageRow>(e, 'SELECT * FROM messages WHERE id=?', row.id);
     if (!row || row.tombstone || row.deletion !== 'none') return;
-    await album(e, job, row, m, u, waitUntil); return;
+    await album(e, job, row, m, u, waitUntil);
+    if(privateChat)await initialLongCaption(e,row.id,m,u);
+    return;
   }
   // copyOne rechecks the current row before preparing its request. Album
   // batches and terminal receipt recovery retain their own state reads.
   if (row.delivery === 'pending') await copyOne(e, row, m, u, undefined, waitUntil);
   else if (row.direction === 'out') {await syncReceipt(e, row.id, false, waitUntil);await restoreDeliveryNotice(e,row,waitUntil);}
+  if(privateChat)await initialLongCaption(e,row.id,m,u);
 }
 
 async function recoverPrivateTarget(e: Env, row: MessageRow): Promise<void> {
@@ -523,9 +554,13 @@ async function deleteRow(e:Env,row:MessageRow,opKey:string,guard?:IssueGuard,wai
     await one(e,'SELECT id FROM messages WHERE user_id=? AND private_id=? AND id!=? LIMIT 1',row.user_id,row.private_id,row.id)) {
     result='conflict';
   } else {
-    const outcome=await call(e,opKey,'deleteMessage',{chat_id:row.user_id,message_id:row.private_id},{...guard,deletionRow:row.id});
-    result=await deletionResult(e,row,outcome);
-    if(outcome.status!=='success')code=outcome.code;
+    const mismatch=await privateMappingError(e,row);
+    if(mismatch)result=mismatch;
+    else {
+      const outcome=await call(e,opKey,'deleteMessage',{chat_id:row.user_id,message_id:row.private_id},{...guard,deletionRow:row.id});
+      result=await deletionResult(e,row,outcome);
+      if(outcome.status!=='success')code=outcome.code;
+    }
   }
   // Never release the lock on cancellation. A parallel clear may already
   // have captured this row and an unissued request is not a confirmed delete.

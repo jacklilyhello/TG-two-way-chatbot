@@ -7,11 +7,16 @@ export interface HistoryPlan {
   display:Content;
   retired?:Content;
   archive?:Content;
+  overflow?:Content;
 }
 const content=(m:TGMessage):Content=>({
   text:m.text??m.caption??'',
   entities:((m.text!==undefined?m.entities:m.caption_entities)??[]) as Entity[]
 });
+export const longCaptionHint='说明超过 1024 个字符，完整内容见下方回复。';
+export function longCaption(m:TGMessage):Content|undefined {
+  if(m.text===undefined&&m.caption&&Array.from(m.caption).length>1024)return content(m);
+}
 function mediaId(m:TGMessage) {
   const file=m.photo?.at(-1)??m.video??m.animation??m.document??m.audio??m.voice;
   return file?.file_unique_id||file?.file_id;
@@ -43,6 +48,15 @@ export async function planHistory(e:Env,row:MessageRow,previous:TGMessage,m:TGMe
   const lines=history.map(h=>h.previous_text||'（无说明）');
   if(changed)lines.push(before.text||'（无说明）');
   const plan:HistoryPlan={display:latest,...(changed?{retired:before}:{})};
+  const overflow=longCaption(m);
+  if(overflow) {
+    // A client may submit more text than a bot can put on a caption.
+    // Keep the media in place and use a protected, editable text reply.
+    plan.display={text:longCaptionHint,entities:[]};
+    if(changed)plan.overflow=overflow;
+    if(lines.length)plan.archive=struck(lines);
+    return plan;
+  }
   if(!lines.length)return plan;
   const old=struck(lines);
   const limit=m.text!==undefined?4096:1024;
@@ -62,10 +76,10 @@ export async function planHistory(e:Env,row:MessageRow,previous:TGMessage,m:TGMe
 
 /** Publish the new baseline and retire the old one together. A retry before
  * this commit reads the same input page and the same operation journals. */
-export async function commitEdit(e:Env,row:MessageRow,m:TGMessage,updateId:number,plan?:HistoryPlan|null,archiveStatus?:string) {
-  const statements=[stmt(e,`UPDATE messages SET version=?,payload=?
+export async function commitEdit(e:Env,row:MessageRow,m:TGMessage,updateId:number,plan?:HistoryPlan|null,archiveStatus?:string,overflowId?:number|null) {
+  const statements=[stmt(e,`UPDATE messages SET version=?,payload=?,long_caption_id=?
     WHERE id=? AND version=? AND tombstone=0 AND deletion='none' AND delivery='success'`,
-    updateId,JSON.stringify(m),row.id,row.version)];
+    updateId,JSON.stringify(m),plan?.retired?overflowId??null:row.long_caption_id??null,row.id,row.version)];
   if(plan?.retired)statements.push(stmt(e,`INSERT OR IGNORE INTO message_revisions(message_id,update_id,edited_at,previous_text,previous_entities)
     SELECT ?,?,?,?,? WHERE changes()=1`,row.id,updateId,m.edit_date??m.date,plan.retired.text,JSON.stringify(plan.retired.entities)));
   if(archiveStatus)statements.push(stmt(e,`UPDATE message_revisions SET archive_status=? WHERE message_id=? AND archive_status='inline'

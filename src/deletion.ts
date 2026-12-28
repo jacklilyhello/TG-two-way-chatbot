@@ -26,6 +26,28 @@ export function validPrivateRow(e:Env,row:MessageRow) {
   return row.direction==='broadcast'&&row.source_chat.startsWith('broadcast:')&&row.source_chat.endsWith(':'+row.user_id);
 }
 
+/** A unique mapping can still point to the wrong member if two IDs were
+ * swapped. Cross-check the frozen delivery response, including batch order.
+ * Earlier releases may have retained a confirmed mapping without a journal. */
+export async function privateMappingError(e:Env,row:MessageRow):Promise<'conflict'|'unknown'|null> {
+  if(row.direction==='in')return null;
+  if(row.delivery!=='success')return row.delivery==='unknown'?'unknown':'conflict';
+  const {key,method,members}=await latestDelivery({...e,RECOVERY_EPOCH:row.epoch},row);
+  const op=await one<{method:string;phase:string;result:string|null}>(e,
+    'SELECT method,phase,result FROM operations WHERE op_key=?',`${row.epoch}:${key}`);
+  if(!op)return null;
+  if(op.phase==='issued'||op.phase==='unknown')return 'unknown';
+  if(op.method!==method||op.phase!=='success'||!op.result)return 'conflict';
+  try {
+    const result=JSON.parse(op.result);
+    if(members && (!Array.isArray(result)||result.length!==members.length||new Set(members).size!==members.length||
+       new Set(result.map(r=>r?.message_id)).size!==members.length))return 'conflict';
+    const target=members?result[members.indexOf(row.id)]:result;
+    if(target?.message_id!==row.private_id||target.chat && String(target.chat.id)!==row.user_id)return 'conflict';
+    return null;
+  } catch {return 'conflict';}
+}
+
 async function privateSentAt(e:Env,row:MessageRow):Promise<number|null> {
   if(row.direction==='in') {
     const message=JSON.parse(row.payload) as TGMessage;
@@ -33,7 +55,7 @@ async function privateSentAt(e:Env,row:MessageRow):Promise<number|null> {
   }
   // Admin creation time can precede delivery by hours, e.g. a later retry.
   // A confirmed send time is a conservative upper bound on private delivery.
-  const {key}=await latestDelivery(e,row);
+  const {key}=await latestDelivery({...e,RECOVERY_EPOCH:row.epoch},row);
   const result=await one<{updated_at:number}>(e,"SELECT updated_at FROM operations WHERE op_key=? AND phase='success'",`${row.epoch}:${key}`);
   return result?.updated_at??null;
 }
