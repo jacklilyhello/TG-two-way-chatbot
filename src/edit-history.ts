@@ -25,14 +25,47 @@ export function sameMedia(a:TGMessage,b:TGMessage) {
   return !!mediaId(a)&&mediaId(a)===mediaId(b);
 }
 function sameContent(a:Content,b:Content) {
-  // Entity property order and incidental sender metadata are not formatting.
-  const signature=(entities:Entity[])=>JSON.stringify(entities.map(e=>[
+  // Telegram can reorder nested entities or repeat the same range. Neither
+  // the array order nor incidental sender metadata changes the rendering.
+  const key=(e:Entity)=>JSON.stringify([
     e.type,e.offset,e.length,e.url,e.language,e.custom_emoji_id,(e.user as {id?:number}|undefined)?.id
-  ]));
+  ]);
+  const signature=(entities:Entity[])=>JSON.stringify([...new Set(entities.map(key))].sort());
   return a.text===b.text && signature(a.entities)===signature(b.entities);
 }
-function struck(lines:string[]):Content {
-  const text=lines.join('\n\n');
+const formatNames=new Map(Object.entries({
+  bold:'粗体',italic:'斜体',underline:'下划线',strikethrough:'删除线',spoiler:'剧透',
+  code:'行内代码',pre:'代码块',text_link:'文字链接',url:'网址',custom_emoji:'自定义表情',
+  blockquote:'引用',expandable_blockquote:'折叠引用',text_mention:'提及',mention:'提及'
+}));
+interface RetiredLine {text:string;types:string}
+function describeFormat(types:string) {
+  const names=(JSON.parse(types) as string[]).map(t=>formatNames.get(t)??'其他格式');
+  return [...new Set(names)].sort().join('、')||'纯文本';
+}
+const lengthOf=(text:string)=>Array.from(text).length;
+/** Adjacent revisions can have exactly the same words but different styling.
+ * Show the words once and keep the order of the formatting changes. Never
+ * reactivate old links, mentions or custom emoji in an administrator copy. */
+function struck(lines:RetiredLine[]):Content {
+  const detailed:string[]=[],compact:string[]=[];
+  for(let i=0;i<lines.length;) {
+    const value=lines[i].text||'（无说明）';
+    let end=i+1;
+    while(end<lines.length && lines[end].text===lines[i].text)end++;
+    if(end===i+1) {
+      detailed.push(value);
+      compact.push(value);
+    } else {
+      const formats=lines.slice(i,end).map(line=>describeFormat(line.types));
+      detailed.push(value+'\n（格式变化 · '+formats.join(' → ')+'）');
+      // No longer than the original repeated lines, even for a single glyph.
+      compact.push(value+' '+formats.length+'版');
+    }
+    i=end;
+  }
+  const expanded=detailed.join('\n\n');
+  const text=lengthOf(expanded)<=4096?expanded:compact.join('\n\n');
   return {text,entities:text?[{type:'strikethrough',offset:0,length:text.length}]:[]};
 }
 
@@ -44,9 +77,12 @@ export async function planHistory(e:Env,row:MessageRow,previous:TGMessage,m:TGMe
   const before=content(previous),latest=content(m);
   const changed=!sameContent(before,latest);
   if(!changed&&mediaId(previous)===mediaId(m))return null;
-  const history=await all<{previous_text:string}>(e,"SELECT previous_text FROM message_revisions WHERE message_id=? AND archive_status='inline' ORDER BY id",row.id);
-  const lines=history.map(h=>h.previous_text||'（无说明）');
-  if(changed)lines.push(before.text||'（无说明）');
+  // Read only the names of saved entities. A long URL or a nested Telegram
+  // user object need not be loaded for every earlier edit.
+  const lines=await all<RetiredLine>(e,`SELECT previous_text AS text,
+    (SELECT json_group_array(DISTINCT json_extract(value,'$.type')) FROM json_each(previous_entities) WHERE type='object') AS types
+    FROM message_revisions WHERE message_id=? AND archive_status='inline' ORDER BY id`,row.id);
+  if(changed)lines.push({text:before.text,types:JSON.stringify(before.entities.map(e=>e.type))});
   const plan:HistoryPlan={display:latest,...(changed?{retired:before}:{})};
   const overflow=longCaption(m);
   if(overflow) {
@@ -63,7 +99,10 @@ export async function planHistory(e:Env,row:MessageRow,previous:TGMessage,m:TGMe
   const value=latest.text||'（说明已移除）';
   const label='编辑为：';
   let prefix=old.text+'\n\n'+label;
-  if(Array.from(prefix+value).length>limit || latest.entities.length>=100) {
+  // Bound the saved page too. Compaction must not allow an unbounded number
+  // of same-text revisions to accumulate on the next read.
+  const originalSize=lines.reduce((n,line)=>n+lengthOf(line.text||'（无说明）')+2,0);
+  if(lengthOf(prefix+value)>limit || originalSize+lengthOf(label+value)>limit || latest.entities.length>=100) {
     plan.archive=old;
     prefix=Array.from(label+value).length<=limit?label:'';
   }
