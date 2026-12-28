@@ -5,7 +5,7 @@ import {ensureThread, ensureUser, scheduleCard, ensureInitialCardReady} from './
 import {matchBlockRules} from './block-rules';
 import {setBlocked} from './moderation';
 import {DEFAULT_FIXED_TEXT} from './settings';
-import {deletionNotice,deletionReasons,deletionResult,privateMappingError,validPrivateRow,type DeletionResult} from './deletion';
+import {deletionNotice,deletionReasons,deletionResult,deliveryMappingError,validPrivateRow,type DeletionResult} from './deletion';
 import {syncReceipt} from './receipts';
 import {commitEdit,longCaption,longCaptionHint,planHistory,sameMedia} from './edit-history';
 import {internalForward, admittedBindingMatches, albumMemberBindingMatches,privateAdmissionMatches} from './security';
@@ -554,7 +554,9 @@ async function deleteRow(e:Env,row:MessageRow,opKey:string,guard?:IssueGuard,wai
     await one(e,'SELECT id FROM messages WHERE user_id=? AND private_id=? AND id!=? LIMIT 1',row.user_id,row.private_id,row.id)) {
     result='conflict';
   } else {
-    const mismatch=await privateMappingError(e,row);
+    // Inbound originals belong to the private chat even if no admin copy
+    // was delivered. Only a reply-based recall needs that reverse mapping.
+    const mismatch=row.direction==='in'?null:await deliveryMappingError(e,row);
     if(mismatch)result=mismatch;
     else {
       const outcome=await call(e,opKey,'deleteMessage',{chat_id:row.user_id,message_id:row.private_id},{...guard,deletionRow:row.id});
@@ -585,9 +587,15 @@ export async function deleteSingle(e: Env, job: Job, m: TGMessage, u: UserRow,wa
   if(!row || row.user_id!==u.tgid || row.thread_id!==u.thread_id || row.business!==1 || !['in','out'].includes(row.direction))
     return feedback('未删除：当前话题没有这条消息的用户端映射。请回复原业务消息，不要回复资料卡、历史补充或命令。');
   if(matches.length!==1||!validPrivateRow(e,row))return feedback('未删除：消息映射冲突，已停止操作。');
+  if(row.direction==='in' && row.deletion!=='deleted' && row.deletion!=='unknown') {
+    // Do not tombstone a different private original if album copy IDs were
+    // swapped. A clear uses its own captured private IDs, not this reply.
+    const mismatch=await deliveryMappingError(e,row);
+    if(mismatch)return feedback(mismatch==='unknown'?'未删除：管理员副本投递结果未知，无法确认引用目标。':'未删除：管理员副本映射冲突，已停止操作。');
+  }
   const key=`delete:${row.id}:${job.id}`;
   const repeated=row.deletion==='deleted'&&row.deletion_op!==`${e.RECOVERY_EPOCH}:${key}`;
-  const result=await deleteRow(e,row,key,{threadVersion:{userId:u.tgid,version:u.binding_version,threadId:u.thread_id}},waitUntil);
+  const result=await deleteRow(e,row,key,{deletionAdminId:reply.message_id,threadVersion:{userId:u.tgid,version:u.binding_version,threadId:u.thread_id}},waitUntil);
   if (!row.media_group) await syncReceipt(e,row.id,false,waitUntil);
   if(repeated)return feedback('这条私聊消息此前已确认删除，未重复操作。');
   if (row.media_group) await albumStatus(e, row, true, `delete:${job.id}`,waitUntil);

@@ -29,8 +29,7 @@ export function validPrivateRow(e:Env,row:MessageRow) {
 /** A unique mapping can still point to the wrong member if two IDs were
  * swapped. Cross-check the frozen delivery response, including batch order.
  * Earlier releases may have retained a confirmed mapping without a journal. */
-export async function privateMappingError(e:Env,row:MessageRow):Promise<'conflict'|'unknown'|null> {
-  if(row.direction==='in')return null;
+export async function deliveryMappingError(e:Env,row:MessageRow):Promise<'conflict'|'unknown'|null> {
   if(row.delivery!=='success')return row.delivery==='unknown'?'unknown':'conflict';
   const {key,method,members}=await latestDelivery({...e,RECOVERY_EPOCH:row.epoch},row);
   const op=await one<{method:string;phase:string;result:string|null}>(e,
@@ -43,7 +42,10 @@ export async function privateMappingError(e:Env,row:MessageRow):Promise<'conflic
     if(members && (!Array.isArray(result)||result.length!==members.length||new Set(members).size!==members.length||
        new Set(result.map(r=>r?.message_id)).size!==members.length))return 'conflict';
     const target=members?result[members.indexOf(row.id)]:result;
-    if(target?.message_id!==row.private_id||target.chat && String(target.chat.id)!==row.user_id)return 'conflict';
+    const inbound=row.direction==='in';
+    if(target?.message_id!==(inbound?row.admin_id:row.private_id) ||
+       target.chat && String(target.chat.id)!==(inbound?e.ADMIN_CHAT_ID:row.user_id) ||
+       inbound && target.message_thread_id!==undefined && target.message_thread_id!==row.thread_id)return 'conflict';
     return null;
   } catch {return 'conflict';}
 }
